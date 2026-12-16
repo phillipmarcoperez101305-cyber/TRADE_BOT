@@ -113,7 +113,15 @@ Run this check during market hours. It checks the model, terminal permissions, a
 .\.venv\Scripts\python.exe demo.py
 ```
 
-After **DEMO CHECK PASSED**, choose one command. The first command runs the strategy at your configured confidence threshold.
+Once you see **DEMO CHECK PASSED**, verify the broker's order validation path while the market is open. Keep `DRY_RUN=True` and use a demo account. This builds a minimum-volume Sell example with stops from closed bars, calls only the MT5 preflight and exits. It never calls `order_send`.
+
+```powershell
+.\.venv\Scripts\python.exe mt5_client.py --check-order
+```
+
+Look for **ORDER CHECK PASSED. No order sent.** If the API rejects a positional request with error −2 and "Unnamed arguments not allowed", the client can check individual named fields and verifies the request echoed by MT5. Other parameter errors stop validation. A later order still requires its own successful check. The bot never retries a send to try another calling convention.
+
+After both checks pass, choose one command. The first command runs the strategy at your configured confidence threshold.
 
 ```powershell
 .\.venv\Scripts\python.exe demo.py --start

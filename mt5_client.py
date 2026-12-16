@@ -24,9 +24,11 @@ class BrokerError(RuntimeError):
 
 
 class APIError(BrokerError):
-    def __init__(self, method: str, code: int):
-        self.method, self.code = method, code
+    def __init__(self, method: str, code: int, reason: str = ""):
+        self.method, self.code, self.reason = method, code, reason
         detail = f"{method} failed ({code})"
+        if reason:
+            detail += f" {reason}"
         if code == -3:
             detail += (
                 " MT5 reported insufficient memory. Close unused charts, set Max bars in "
@@ -150,23 +152,26 @@ class MT5Client:
         self.identity: tuple[int, str] | None = None
         self.tf = cfg.timeframe(self.api)
 
-    def _error(self, action: str) -> int:
+    def _error(self, action: str) -> tuple[int, str]:
         try:
             code, message = self.api.last_error()
         except Exception as exc:  # noqa: BLE001 - preserve the original transport failure
             code, message = -1, str(exc)
         log.error("%s last_error=(%s, %s)", action, code, message)
-        return code
+        return code, str(message)
 
     def _raw(self, name: str, *args: Any, **kwargs: Any) -> Any:
         try:
-            result = getattr(self.api, name)(*args, **kwargs)
+            method = getattr(self.api, name)
+            # Native extensions can distinguish a null keyword pointer from an
+            # empty kwargs dict. A positional TradeRequest must travel alone.
+            result = method(*args, **kwargs) if kwargs else method(*args)
         except Exception as exc:
             self._error(name)
             raise BrokerError(f"{name}: {exc}") from exc
         if result is False or (result is None and name != "shutdown"):
-            code = self._error(name)
-            raise APIError(name, code)
+            code, reason = self._error(name)
+            raise APIError(name, code, reason)
         return result
 
     def shutdown(self) -> None:
@@ -246,9 +251,8 @@ class MT5Client:
                     return account
                 return self._raw(name, *args, **kwargs)
             except BrokerError as exc:
-                # Reinitializing cannot repair an allocation failure. Let history
-                # requests shrink their chunk or pass the error to the operator.
-                if isinstance(exc, APIError) and exc.code == -3:
+                # Reconnecting cannot fix invalid arguments or allocation failures.
+                if isinstance(exc, APIError) and exc.code in (-2, -3):
                     raise
                 if attempt == 2:
                     raise
@@ -389,11 +393,35 @@ class MT5Client:
             raise BrokerError("No supported deal filling policy")
         return choices
 
-    def checked(self, request: dict) -> dict:
-        """Only try a different policy on an explicit invalid-fill rejection."""
+    def _check_payload(self, payload: dict) -> tuple[Any, bool]:
+        """Probe only order_check. Never discover argument conventions by sending."""
+        try:
+            return self.call("order_check", payload), False
+        except APIError as exc:
+            if (
+                exc.method != "order_check"
+                or exc.code != -2
+                or "unnamed arguments not allowed" not in exc.reason.lower()
+            ):
+                raise
+        log.warning("MT5 rejected positional order_check. Checking named trade fields.")
+        result = self.call("order_check", **payload)
+        if result.retcode == 0:
+            # In named mode, require the terminal to echo each checked parameter.
+            # A successful check of defaults cannot authorize an unrelated order.
+            echo = getattr(result, "request", None)
+            for field, expected in payload.items():
+                if getattr(echo, field, None) != expected:
+                    raise BrokerError(
+                        f"Named order_check did not confirm {field}. No order sent."
+                    )
+        return result, True
+
+    def _preflight(self, request: dict) -> tuple[dict, bool]:
+        """Bind a validated payload to its exact calling convention."""
         for mode in self.fillings(self.call("symbol_info", self.symbol)):
             payload = dict(request, type_filling=mode)
-            result = self.call("order_check", payload)
+            result, named = self._check_payload(payload)
             log.info(
                 "order_check request=%s retcode=%s comment=%s",
                 payload,
@@ -401,18 +429,23 @@ class MT5Client:
                 result.comment,
             )
             if result.retcode == 0:
-                return payload
+                return payload, named
             self._error("order_check rejected")
             if result.retcode != self.api.TRADE_RETCODE_INVALID_FILL:
                 raise BrokerError(f"Order check failed: {result.retcode} {result.comment}")
         raise BrokerError("All supported filling policies rejected")
 
+    def checked(self, request: dict) -> dict:
+        """Validate a trade request without sending it."""
+        payload, _ = self._preflight(request)
+        return payload
+
     def submit(self, request: dict, guard: Callable[[dict], None]) -> Any:
         """Perform the last preflight and submit exactly once, never on dry runs."""
         if self.cfg.dry_run:
             raise BrokerError("Sending disabled in dry run")
-        checked = self.checked(request)
-        guard(checked)
+        checked, named = self._preflight(request)
+        guard(checked.copy())
         account = self._verify()
         terminal = self._raw("terminal_info")
         if not (
@@ -423,7 +456,10 @@ class MT5Client:
         ):
             raise BrokerError("Terminal or account disallows algorithmic trading")
         try:
-            result = self._raw("order_send", checked)
+            if named:
+                result = self._raw("order_send", **checked)
+            else:
+                result = self._raw("order_send", checked)
         except BrokerError as exc:
             raise UncertainExecution("Unknown order outcome. Inspect terminal history.") from exc
         log.info("order_send result=%s", result)
@@ -435,7 +471,46 @@ class MT5Client:
         return result
 
 
-def diagnostics() -> None:
+def check_demo_order(client: MT5Client) -> None:
+    """Validate one minimum-volume demo Sell request. Never call submit or order_send."""
+    from features import WARMUP, build_features
+
+    api, cfg = client.api, client.cfg
+    account = client.call("account_info")
+    demo = getattr(api, "ACCOUNT_TRADE_MODE_DEMO", None)
+    if not cfg.dry_run or demo is None or getattr(account, "trade_mode", None) != demo:
+        raise BrokerError("Use a DEMO account and DRY_RUN=True for this check.")
+    spec = client.contract()
+    closed, _ = client.recent(WARMUP)
+    atr = float(build_features(closed, cfg).atr_14.iat[-1])
+    tick = client.call("symbol_info_tick", client.symbol)
+    age = time.time() - (tick.time - cfg.shift)
+    if not (-2 <= age <= cfg.max_quote_age_seconds and 0 < tick.bid <= tick.ask < math.inf):
+        raise BrokerError("Quote stale or invalid. Run the check during market hours.")
+    if not math.isfinite(atr) or atr <= 0:
+        raise BrokerError("Missing closed-candle ATR.")
+    sl, tp = spec.levels(-1, tick.bid, atr, cfg)
+    if not spec.valid_stops(-1, tick.bid, tick.ask, sl, tp):
+        raise BrokerError("Stop distances are invalid for this quote.")
+    client.checked(
+        {
+            "action": api.TRADE_ACTION_DEAL,
+            "symbol": client.symbol,
+            "type": api.ORDER_TYPE_SELL,
+            "price": float(tick.bid),
+            "volume": float(spec.volume_min),
+            "deviation": cfg.deviation_points,
+            "sl": sl,
+            "tp": tp,
+            "type_time": api.ORDER_TIME_GTC,
+            "magic": cfg.magic_number,
+            "comment": "xau-ml",
+        }
+    )
+    print("ORDER CHECK PASSED. No order sent.")
+
+
+def diagnostics(*, check_order: bool = False) -> None:
     """Print read-only account, time and contract checks without creating orders."""
     from zoneinfo import ZoneInfo
 
@@ -444,6 +519,9 @@ def diagnostics() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     cfg = load_settings()
     with MT5Client(cfg) as client:
+        if check_order:
+            check_demo_order(client)
+            return
         info = client.call("symbol_info", client.symbol)
         tick = client.call("symbol_info_tick", client.symbol)
         terminal = client.call("terminal_info")
@@ -470,7 +548,15 @@ def diagnostics() -> None:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Read-only MT5 checks.")
+    parser.add_argument(
+        "--check-order",
+        action="store_true",
+        help="Run order_check on a demo account. Does not send any order.",
+    )
     try:
-        diagnostics()
+        diagnostics(check_order=parser.parse_args().check_order)
     except BrokerError as exc:
         raise SystemExit(str(exc)) from None
