@@ -1,0 +1,454 @@
+"""MT5 transport and broker-aware order construction. No terminal needed for simulation."""
+
+from __future__ import annotations
+
+import importlib
+import logging
+import math
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
+from typing import Any, Self
+
+import pandas as pd
+
+from config import Settings
+
+log = logging.getLogger(__name__)
+
+
+class BrokerError(RuntimeError):
+    """Terminal, account or trade validation failure."""
+
+
+class APIError(BrokerError):
+    def __init__(self, method: str, code: int):
+        self.method, self.code = method, code
+        super().__init__(f"{method} failed ({code})")
+
+
+class UncertainExecution(BrokerError):
+    """Submission may have reached the server. Never automatically replay it."""
+
+
+@dataclass(frozen=True)
+class Contract:
+    point: float
+    tick_size: float
+    tick_loss: float
+    tick_profit: float
+    volume_min: float
+    volume_max: float
+    volume_step: float
+    digits: int
+    stops_points: int
+    hedging: bool
+
+    @classmethod
+    def read(cls, info: Any, hedging: bool) -> Contract:
+        """Read the current tick values in account currency per lot."""
+        result = cls(
+            info.point,
+            info.trade_tick_size,
+            getattr(info, "trade_tick_value_loss", 0) or info.trade_tick_value,
+            getattr(info, "trade_tick_value_profit", 0) or info.trade_tick_value,
+            info.volume_min,
+            info.volume_max,
+            info.volume_step,
+            info.digits,
+            info.trade_stops_level,
+            hedging,
+        )
+        if (
+            any(
+                not math.isfinite(x) or x <= 0
+                for x in (
+                    result.point,
+                    result.tick_size,
+                    result.tick_loss,
+                    result.tick_profit,
+                    result.volume_min,
+                    result.volume_max,
+                    result.volume_step,
+                )
+            )
+            or result.volume_min > result.volume_max
+        ):
+            raise BrokerError(
+                "Invalid contract or tick value. Check Market Watch and currency conversion quotes."
+            )
+        return result
+
+    def lots(self, equity: float, distance: float, cfg: Settings) -> float:
+        """Round risk down. Reject a trade if its minimum lot would exceed the budget."""
+        if (
+            not math.isfinite(equity)
+            or not math.isfinite(distance)
+            or equity <= 0
+            or distance <= 0
+        ):
+            return 0.0
+        loss = (
+            distance + cfg.slippage_points * self.point
+        ) / self.tick_size * self.tick_loss + cfg.commission_per_lot
+        cap = Decimal(str(min(self.volume_max, equity * cfg.risk_per_trade / loss)))
+        minimum, step = Decimal(str(self.volume_min)), Decimal(str(self.volume_step))
+        if cap < minimum:
+            return 0.0
+        return float(minimum + ((cap - minimum) // step) * step)
+
+    def levels(self, side: int, price: float, atr: float, cfg: Settings) -> tuple[float, float]:
+        """Round barriers outwards to the tradable tick grid."""
+        unit = Decimal(str(self.tick_size))
+
+        def snap(offset: float) -> float:
+            ticks = Decimal(str(price + offset)) / unit
+            mode = ROUND_CEILING if offset > 0 else ROUND_FLOOR
+            return round(float(ticks.to_integral_value(rounding=mode) * unit), self.digits)
+
+        return snap(-side * atr * cfg.sl_atr), snap(side * atr * cfg.tp_atr)
+
+    def valid_stops(self, side: int, bid: float, ask: float, sl: float, tp: float) -> bool:
+        reference = bid if side == 1 else ask
+        return (
+            min(sl, tp) > 0
+            and min(side * (reference - sl), side * (tp - reference))
+            >= max(self.tick_size, self.stops_points * self.point) - 1e-10
+        )
+
+    def pnl(self, change: float, lots: float) -> float:
+        return (
+            change / self.tick_size * (self.tick_profit if change >= 0 else self.tick_loss) * lots
+        )
+
+
+def rates_frame(rates: Any, cfg: Settings) -> pd.DataFrame:
+    """Normalize MT5 seconds to an ascending, unique UTC opening-time index."""
+    df = pd.DataFrame(rates)
+    if df.empty:
+        raise BrokerError("No rates returned")
+    df.index = pd.to_datetime(df.pop("time") - cfg.shift, unit="s", utc=True)
+    df = df.loc[~df.index.duplicated(keep="last")].sort_index()
+    return df[["open", "high", "low", "close", "spread"]].astype(float)
+
+
+class MT5Client:
+    """Pin one terminal account and symbol across bounded reconnect attempts."""
+
+    def __init__(self, cfg: Settings, api: Any = None):
+        self.cfg = cfg
+        self.api = api if api is not None else importlib.import_module("MetaTrader5")
+        self.symbol = ""
+        self.identity: tuple[int, str] | None = None
+        self.tf = cfg.timeframe(self.api)
+
+    def _error(self, action: str) -> int:
+        try:
+            code, message = self.api.last_error()
+        except Exception as exc:  # noqa: BLE001 - preserve the original transport failure
+            code, message = -1, str(exc)
+        log.error("%s last_error=(%s, %s)", action, code, message)
+        return code
+
+    def _raw(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = getattr(self.api, name)(*args, **kwargs)
+        except Exception as exc:
+            self._error(name)
+            raise BrokerError(f"{name}: {exc}") from exc
+        if result is False or (result is None and name != "shutdown"):
+            code = self._error(name)
+            raise APIError(name, code)
+        return result
+
+    def shutdown(self) -> None:
+        try:
+            self._raw("shutdown")
+        except BrokerError:
+            log.exception("Terminal shutdown failed")
+
+    def __enter__(self) -> Self:
+        self.connect()
+        try:
+            names = {x.name.casefold(): x.name for x in self.call("symbols_get")}
+            candidates = [self.cfg.mt5_symbol]
+            if self.cfg.mt5_symbol.upper() in ("XAUUSD", "XAUUSDM", "GOLD"):
+                candidates += ["XAUUSD", "XAUUSDm", "GOLD"]
+            for name in dict.fromkeys(candidates):
+                actual = names.get(name.casefold())
+                if actual:
+                    self.call("symbol_select", actual, True)
+                    self.symbol = actual
+                    log.info("Selected %s on %s", actual, self.identity)
+                    return self
+            raise BrokerError(
+                f"No matching gold symbol among {candidates}. Set MT5_SYMBOL explicitly."
+            )
+        except Exception:
+            self.shutdown()
+            raise
+
+    def __exit__(self, *args: object) -> None:
+        self.shutdown()
+
+    def _verify(self) -> Any:
+        if not self._raw("terminal_info").connected:
+            self._error("terminal offline")
+            raise BrokerError("Terminal offline")
+        account = self._raw("account_info")
+        key = (account.login, account.server)
+        if (self.identity and key != self.identity) or (
+            self.cfg.mt5_login and account.login != self.cfg.mt5_login
+        ):
+            raise BrokerError("Unexpected account or server")
+        self.identity = key
+        return account
+
+    def connect(self) -> None:
+        for attempt in range(4):
+            try:
+                args = (self.cfg.mt5_path,) if self.cfg.mt5_path else ()
+                self._raw("initialize", *args, timeout=15000)
+                self._verify()
+                if self.symbol:
+                    self._raw("symbol_select", self.symbol, True)
+                return
+            except BrokerError:
+                log.exception("Connection attempt %d failed", attempt + 1)
+                self.shutdown()
+                if attempt == 3:
+                    raise
+                time.sleep(2**attempt)
+
+    def call(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """Retry reads and preflights. An ambiguous send always requires reconciliation."""
+        if name == "order_send":
+            raise ValueError("Use submit for non-idempotent calls")
+        for attempt in range(3):
+            try:
+                account = self._verify()
+                if name == "account_info":
+                    return account
+                return self._raw(name, *args, **kwargs)
+            except BrokerError:
+                if attempt == 2:
+                    raise
+                self.connect()
+        raise AssertionError("unreachable")
+
+    def contract(self) -> Contract:
+        account = self.call("account_info")
+        return Contract.read(
+            self.call("symbol_info", self.symbol),
+            account.margin_mode == self.api.ACCOUNT_MARGIN_MODE_RETAIL_HEDGING,
+        )
+
+    def recent(self, count: int) -> tuple[pd.DataFrame, pd.Timestamp]:
+        """Discard the changing candle. Its opening timestamp alone identifies rollover."""
+        raw = self.call("copy_rates_from_pos", self.symbol, self.tf, 0, count + 1)
+        frame = rates_frame(raw, self.cfg)
+        if len(frame) < count + 1:
+            raise BrokerError(f"Load at least {count + 1} unique bars in the terminal")
+        return frame.iloc[:-1].copy(), frame.index[-1]
+
+    def _anchor(self, pos: int) -> int | None:
+        """Probe history depth. MT5 can report no history or an invalid index at its edge."""
+        for attempt in range(3):
+            try:
+                self._verify()
+                bars = self._raw("copy_rates_from_pos", self.symbol, self.tf, pos, 1)
+                return int(bars[0]["time"]) if len(bars) else None
+            except BrokerError as exc:
+                if (
+                    pos
+                    and isinstance(exc, APIError)
+                    and exc.method == "copy_rates_from_pos"
+                    and exc.code in (-4, -2)
+                ):
+                    return None
+                if attempt == 2:
+                    raise
+                self.connect()
+        raise AssertionError("unreachable")
+
+    def _range(self, start: int, end: int) -> pd.DataFrame:
+        """Require both endpoints so silent truncation cannot pass unnoticed."""
+        raw = self.call(
+            "copy_rates_range",
+            self.symbol,
+            self.tf,
+            datetime.fromtimestamp(start, UTC),
+            datetime.fromtimestamp(end, UTC),
+        )
+        if not len(raw) or raw[0]["time"] != start or raw[-1]["time"] != end:
+            raise BrokerError("Truncated history chunk")
+        return rates_frame(raw, self.cfg)
+
+    def history(self, chunk: int = 8192) -> pd.DataFrame:
+        """Download the full terminal-visible series. Verify contiguous positions per chunk."""
+        for attempt in range(3):
+            newest = self._anchor(0)
+            if newest is None:
+                raise BrokerError("Open a chart and synchronize history first")
+            try:
+                return self._snapshot(newest, chunk)
+            except BrokerError:
+                if attempt == 2 or newest == self._anchor(0):
+                    raise
+                log.warning("A candle opened during the download. Refreshing the snapshot.")
+        raise AssertionError("unreachable")
+
+    def _snapshot(self, newest: int, chunk: int) -> pd.DataFrame:
+        """Read one consistent set of relative positions across overlapping chunks."""
+        if chunk < 2:
+            raise ValueError("Chunk size must be >= 2")
+        limit = int(self.call("terminal_info").maxbars)
+        upper = limit if limit > 0 else 2**31 - 1
+        lo, hi = 0, min(chunk, upper)
+        while hi < upper and self._anchor(hi) is not None:
+            lo, hi = hi, min(upper, hi * 2)
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if self._anchor(mid) is None:
+                hi = mid
+            else:
+                lo = mid
+        log.info("Found %d visible bars including forming bar", lo + 1)
+        frames = []
+        end_pos = 0
+        while end_pos < lo:
+            size = min(chunk, lo - end_pos)
+            while True:
+                start, end = self._anchor(end_pos + size), self._anchor(end_pos)
+                if start is None or end is None:
+                    raise BrokerError("History changed. Synchronize chart and retry.")
+                try:
+                    part = self._range(start, end)
+                    if len(part) != size + 1:
+                        raise BrokerError("Unexpected number of bars in range")
+                    frames.append(part)
+                    break
+                except BrokerError:
+                    if size <= 1:
+                        raise
+                    size //= 2
+                    log.warning("Retrying smaller chunk of %d intervals", size)
+            end_pos += size
+        if not frames:
+            raise BrokerError("Insufficient history")
+        bars = pd.concat(frames).sort_index()
+        bars = bars[~bars.index.duplicated(keep="first")]
+        cutoff = pd.Timestamp(newest - self.cfg.shift, unit="s", tz="UTC")
+        bars = bars.loc[:cutoff]
+        if bars.index[-1] != cutoff or len(bars) < lo + 1:
+            raise BrokerError("Bar rollover or missing history during download. Retry training.")
+        return bars.iloc[:-1].copy()
+
+    def exposure(self) -> tuple[list[Any], list[Any], list[Any]]:
+        """Return all strategy positions, active orders, and foreign positions on this symbol."""
+        positions = self.call("positions_get")
+        orders = self.call("orders_get")
+        magic = self.cfg.magic_number
+        return (
+            [p for p in positions if p.magic == magic],
+            [o for o in orders if o.magic == magic],
+            [p for p in positions if p.symbol == self.symbol and p.magic != magic],
+        )
+
+    def fillings(self, info: Any) -> list[int]:
+        """SYMBOL_FILLING flags are 1/2, unlike ORDER_FILLING enumeration values."""
+        a = self.api
+        choices = []
+        for name, flag in (("FOK", 1), ("IOC", 2)):
+            if info.filling_mode & getattr(a, "SYMBOL_FILLING_" + name, flag):
+                choices.append(getattr(a, "ORDER_FILLING_" + name))
+        if info.trade_exemode != a.SYMBOL_TRADE_EXECUTION_MARKET:
+            choices.append(a.ORDER_FILLING_RETURN)
+        if not choices:
+            raise BrokerError("No supported deal filling policy")
+        return choices
+
+    def checked(self, request: dict) -> dict:
+        """Only try a different policy on an explicit invalid-fill rejection."""
+        for mode in self.fillings(self.call("symbol_info", self.symbol)):
+            payload = dict(request, type_filling=mode)
+            result = self.call("order_check", payload)
+            log.info(
+                "order_check request=%s retcode=%s comment=%s",
+                payload,
+                result.retcode,
+                result.comment,
+            )
+            if result.retcode == 0:
+                return payload
+            self._error("order_check rejected")
+            if result.retcode != self.api.TRADE_RETCODE_INVALID_FILL:
+                raise BrokerError(f"Order check failed: {result.retcode} {result.comment}")
+        raise BrokerError("All supported filling policies rejected")
+
+    def submit(self, request: dict, guard: Callable[[dict], None]) -> Any:
+        """Perform the last preflight and submit exactly once, never on dry runs."""
+        if self.cfg.dry_run:
+            raise BrokerError("Sending disabled in dry run")
+        checked = self.checked(request)
+        guard(checked)
+        account = self._verify()
+        terminal = self._raw("terminal_info")
+        if not (
+            terminal.trade_allowed
+            and not terminal.tradeapi_disabled
+            and account.trade_allowed
+            and account.trade_expert
+        ):
+            raise BrokerError("Terminal or account disallows algorithmic trading")
+        try:
+            result = self._raw("order_send", checked)
+        except BrokerError as exc:
+            raise UncertainExecution("Unknown order outcome. Inspect terminal history.") from exc
+        log.info("order_send result=%s", result)
+        if result.retcode != self.api.TRADE_RETCODE_DONE:
+            self._error(f"order_send retcode={result.retcode}")
+            raise UncertainExecution(
+                f"Reconcile order before resuming: {result.retcode} {result.comment}"
+            )
+        return result
+
+
+def diagnostics() -> None:
+    """Print read-only account, time and contract checks without creating orders."""
+    from zoneinfo import ZoneInfo
+
+    from config import load_settings
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    cfg = load_settings()
+    with MT5Client(cfg) as client:
+        info = client.call("symbol_info", client.symbol)
+        tick = client.call("symbol_info_tick", client.symbol)
+        terminal = client.call("terminal_info")
+        bars, rollover = client.recent(1)
+        zone = ZoneInfo(cfg.broker_timezone)
+        account = client.call("account_info")
+        print(
+            f"Symbol {client.symbol} | Account {account.login} {account.server} {account.currency}"
+        )
+        print(
+            f"Max bars {terminal.maxbars} | Terminal trading {terminal.trade_allowed} | Python API blocked {terminal.tradeapi_disabled}"
+        )
+        print(f"Server clock from settings {datetime.now(zone)}")
+        print(
+            f"Forming open {rollover.tz_convert(zone)} | Closed open {bars.index[0].tz_convert(zone)}"
+        )
+        print(
+            f"Quote age {time.time() - (tick.time - cfg.shift):.1f}s | Spread {(tick.ask - tick.bid) / info.point:.1f} points"
+        )
+        print(client.contract())
+        print("Available deal policies", client.fillings(info))
+        if not cfg.dry_run:
+            print("WARNING DRY_RUN=False. bot.py can send orders.")
+
+
+if __name__ == "__main__":
+    diagnostics()

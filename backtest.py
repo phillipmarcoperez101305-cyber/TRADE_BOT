@@ -1,0 +1,188 @@
+"""Reproduce a held-out backtest offline from a trusted training artifact."""
+
+import math
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import joblib
+import numpy as np
+import pandas as pd
+
+from config import MODEL, Settings, load_settings
+from features import FEATURES, decisions
+from mt5_client import Contract
+
+FORMAT = 1
+
+
+@dataclass
+class Position:
+    side: int
+    price: float
+    sl: float
+    tp: float
+    lots: float
+    opened: int
+
+
+@dataclass
+class Report:
+    trades: int
+    win_rate: float
+    profit_factor: float
+    max_drawdown: float
+    net_return: float
+    sharpe: float
+    final_equity: float
+
+    def __str__(self) -> str:
+        return (
+            f"Trades {self.trades:,} | Win rate {self.win_rate:.2%} | "
+            f"Profit factor {self.profit_factor:.3f} | Max drawdown {self.max_drawdown:.2%}\n"
+            f"Net return {self.net_return:.2%} | Annualized daily Sharpe {self.sharpe:.3f} | "
+            f"Ending equity {self.final_equity:,.2f}"
+        )
+
+
+def load_artifact(cfg: Settings, path: Path = MODEL) -> dict[str, Any]:
+    """Joblib unpickles executable data. Use only a locally trained model."""
+    if not path.exists():
+        raise FileNotFoundError(f"Run train.py first. Missing {path}")
+    data = joblib.load(path)
+    if (
+        data["format"] != FORMAT
+        or data["features"] != FEATURES
+        or data["signature"] != cfg.signature()
+    ):
+        raise ValueError("Feature schema or target settings changed. Retrain the model.")
+    if not data["test"].index[0] > data["calibration_label_end"]:
+        raise ValueError("Invalid calibration/test boundary")
+    return data
+
+
+def simulate(test: pd.DataFrame, signals: np.ndarray, cfg: Settings, spec: Contract) -> Report:
+    """Act at t+1 using only the forecast, ATR and spread known through close t."""
+    if (
+        len(test) < 2
+        or len(test) != len(signals)
+        or not test.index.is_unique
+        or not test.index.is_monotonic_increasing
+    ):
+        raise ValueError("Invalid test alignment")
+    local = test.index.tz_convert(cfg.broker_timezone)
+    times = test.index
+    op, high, low, close, spreads, atr = (
+        test[k].to_numpy() for k in ("open", "high", "low", "close", "spread", "atr_14")
+    )
+    slip = cfg.slippage_points * spec.point
+    balance = peak = day_peak = cfg.initial_equity
+    drawdown = 0.0
+    locked = False
+    day = None
+    daily = {}
+    realized: list[float] = []
+    positions: list[Position] = []
+
+    def mark(bid: float, ask: float) -> float:
+        return balance + sum(
+            spec.pnl(p.side * ((bid if p.side == 1 else ask) - p.price), p.lots)
+            - cfg.commission_per_lot * p.lots
+            for p in positions
+        )
+
+    def settle(p: Position, price: float) -> None:
+        nonlocal balance
+        change = p.side * (price - p.price)
+        net = spec.pnl(change, p.lots) - p.lots * cfg.commission_per_lot
+        realized.append(net)
+        balance += net
+        positions.remove(p)
+
+    def observe(equity: float) -> None:
+        nonlocal peak, drawdown, day_peak, locked
+        peak = max(peak, equity)
+        drawdown = max(drawdown, 1 - equity / peak)
+        day_peak = max(day_peak, equity)
+        locked |= equity <= 0 or equity <= day_peak * (1 - cfg.daily_max_drawdown)
+
+    for i in range(1, len(test)):
+        # The final spread recorded for bar i is unavailable at its open.
+        spread = spreads[i - 1] * spec.point
+        bid, ask = op[i], op[i] + spread
+        if local[i].date() != day:
+            day, day_peak, locked = local[i].date(), mark(bid, ask), False
+        for p in positions.copy():
+            quote = bid if p.side == 1 else ask
+            if p.side * (quote - p.sl) <= 0:
+                settle(p, quote - p.side * slip)
+            elif p.side * (quote - p.tp) >= 0:
+                settle(p, p.tp)
+            elif i - p.opened >= cfg.horizon_bars:
+                settle(p, quote - p.side * slip)
+        equity = mark(bid, ask)
+        observe(equity)
+        side = int(signals[i - 1])
+        contiguous = times[i] - times[i - 1] == pd.Timedelta(seconds=cfg.seconds)
+        if (
+            side
+            and not locked
+            and contiguous
+            and cfg.in_session(local[i].hour)
+            and spreads[i - 1] <= cfg.max_spread_points
+            and atr[i - 1] > 0
+            and len(positions) < (cfg.max_open_trades if spec.hedging else 1)
+        ):
+            price = (ask if side == 1 else bid) + side * slip
+            sl, tp = spec.levels(side, price, atr[i - 1], cfg)
+            lots = spec.lots(equity, abs(price - sl), cfg)
+            if lots and spec.valid_stops(side, bid, ask, sl, tp):
+                positions.append(Position(side, price, sl, tp, lots, i))
+        for p in positions.copy():
+            shift = spread if p.side == -1 else 0
+            worst = low[i] if p.side == 1 else high[i] + shift
+            best = high[i] if p.side == 1 else low[i] + shift
+            if p.side * (worst - p.sl) <= 0:
+                settle(p, p.sl - p.side * slip)
+            elif p.side * (best - p.tp) >= 0:
+                settle(p, p.tp)
+            elif i == len(test) - 1:
+                settle(p, close[i] + shift - p.side * slip)
+        ending = mark(close[i], close[i] + spread)
+        observe(ending)
+        daily[day] = ending
+        if ending <= 0:
+            break
+    series = pd.Series([cfg.initial_equity, *daily.values()], dtype=float).pct_change().dropna()
+    sd = series.std()
+    sharpe = float(math.sqrt(252) * series.mean() / sd) if sd > 0 else math.nan
+    gains = sum(x for x in realized if x > 0)
+    losses = -sum(x for x in realized if x < 0)
+    factor = gains / losses if losses else (math.inf if gains else math.nan)
+    return Report(
+        len(realized),
+        sum(x > 0 for x in realized) / len(realized) if realized else 0.0,
+        factor,
+        drawdown,
+        ending / cfg.initial_equity - 1,
+        sharpe,
+        ending,
+    )
+
+
+def evaluate(data: dict, cfg: Settings) -> Report:
+    test = data["test"]
+    print(
+        f"{data['symbol']} {cfg.mt5_timeframe} | {test.index[0]} through {test.index[-1]} | {data['currency']}"
+    )
+    signals, _ = decisions(data["model"], test, cfg)
+    return simulate(test, signals, cfg, Contract(**data["contract"]))
+
+
+def main() -> None:
+    cfg = load_settings()
+    print(evaluate(load_artifact(cfg), cfg))
+
+
+if __name__ == "__main__":
+    main()

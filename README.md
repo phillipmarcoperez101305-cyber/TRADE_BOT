@@ -1,0 +1,120 @@
+# XAU/USD trading with MetaTrader 5
+
+This project trains a three-class LightGBM model on completed broker candles, measures performance on a later period and runs the same features against MT5. Start with a **demo account**. The default `DRY_RUN=True` logs proposed orders without sending requests to the trade server.
+
+Gold CFDs are leveraged. A stop may fill beyond its trigger. The risk budget and drawdown threshold cannot guarantee a maximum loss. No trained model, performance claim or credentials are included.
+
+## 1. Prepare Windows and the terminal
+
+1. Install **64-bit CPython 3.11** from [python.org](https://www.python.org/downloads/windows/) with the Python launcher. Python 3.12 x64 is also suitable. Install your broker's **MetaTrader 5 desktop terminal** on the same Windows computer. The official MT5 Python extension needs Windows.
+2. Open MT5. Choose **File → Login to Trade Account** and sign in to your broker's demo server with a trading password. Confirm the account number, server and moving quotes during market hours. Keep the terminal running under the same Windows user as Python.
+3. Open **View → Market Watch** (Ctrl+M). Right-click the list and select **Show All**. Locate your gold contract, right-click **Specification** and check its quote digits, tick size, lot limits and trading hours. Open **Chart Window** and choose **M15**.
+4. Open **Tools → Options** (Ctrl+O) → **Charts**. Set **Max bars in chart** to **Unlimited**, press **OK**, then restart MT5. If that build lacks Unlimited, use the largest accepted value. Disable chart auto-scroll temporarily and press **Home** repeatedly to request older bars. Wait for synchronization. Increasing this limit may require considerable memory.
+5. For demo order testing, open **Tools → Options → Expert Advisors**. Check **Allow algorithmic trading** and clear **Disable automated trading via external Python API**. Click **OK**, then enable **Algo Trading** on the main toolbar (Ctrl+E). Confirm the enabled icon. These permissions allow order transmission from external processes. You can leave them disabled during data collection and dry runs.
+6. Enable automatic clock synchronization in Windows. The bot checks quote age and the time since the new candle opened.
+
+## 2. Install and configure
+
+Extract the archive. Open PowerShell **inside the xau_mt5 folder** containing `train.py`. These commands use the virtual environment directly and work without activating it.
+
+```powershell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m pip check
+Copy-Item .env.example .env
+notepad .env
+```
+
+Copy the example only on first setup. Process environment variables take precedence over `.env`. Keep the file private. MT5 supplies the authenticated session. No password is stored in the project.
+
+| Setting | How to choose it |
+|---|---|
+| `MT5_SYMBOL`, `MT5_TIMEFRAME` | Defaults are XAUUSD and M15. The wrapper tries the configured gold name first, then XAUUSD, XAUUSDm and GOLD. Enter a custom name such as XAUUSD.a exactly. Fixed intervals M1 through D1 supported by MT5 are listed in config.py. |
+| `MT5_PATH`, `MT5_LOGIN` | When several terminals are installed, set a full path such as `C:\Program Files\MetaTrader 5\terminal64.exe`. Enter the intended account number for an identity check. It is required when dry run is off. |
+| `BROKER_TIMEZONE` | Set the IANA timezone whose local time and daylight-saving schedule match the server. The default assumes UTC. Check against Market Watch. |
+| `MT5_TIMESTAMP_SHIFT_HOURS` | Leave at 0 for UTC epochs. If raw quote times are consistently two hours ahead of UTC, set 2 to subtract two hours before conversion. The shift applies to bars, ticks and position times. A fixed correction cannot model a changing raw timestamp offset. Verify historical alignment around DST changes before using such feeds. |
+| `SESSION_START_HOUR`, `SESSION_END_HOUR` | Broker-local integer hours, start inclusive, end exclusive. 0 and 24 allow all hours. 22 and 4 span midnight. |
+| `RISK_PER_TRADE`, `DAILY_MAX_DRAWDOWN` | Fractions of account equity. Defaults risk 1% per entry and latch the daily entry stop at 3% below the highest observed account equity that broker day. |
+| `MAX_OPEN_TRADES`, `MAGIC_NUMBER` | One strategy position by default. Assign a unique magic number per strategy. The count covers the entire account for that magic number. A pending strategy order blocks new entries. |
+| `MAX_SPREAD_POINTS`, `SLIPPAGE_POINTS`, `DEVIATION_POINTS` | All in broker points. Defaults are 35 for the spread cap, 3 for simulated slippage and the sizing allowance, and 10 for requested deal deviation. With point 0.01, 35 points equal 0.35 price units. Market execution can ignore deviation. |
+| `SL_ATR`, `TP_ATR`, `HORIZON_BARS` | Default stop 1.5 ATR, take profit 2 ATR and time limit 16 trading candles. |
+| `INITIAL_EQUITY`, `COMMISSION_PER_LOT` | Starting backtest equity and round-trip commission per lot in account currency. Defaults are 10000 and 0. Enter your fee schedule. Live size uses account equity. |
+| `MIN_PROBABILITY` | Directional confidence cutoff, default 0.50. If no prediction qualifies, the strategy remains flat. |
+| `MAX_QUOTE_AGE_SECONDS`, `MAX_ENTRY_DELAY_SECONDS` | Default maximum quote age 10 seconds and entry delay 30 seconds. Missed opportunities are skipped. |
+
+## 3. Verify the connection
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest -v
+.\.venv\Scripts\python.exe mt5_client.py
+```
+
+The tests use fabricated candles and a fake API, including simulated disconnections and orders. Outputs from those tests have no investment significance. The second command is read-only and uses the actual terminal. Compare the selected symbol, account, broker clock, current candle opening time, spread, point size, lot step and quote age to MT5. During active trading the quote age should be close to zero. Investigate stale quotes, unexpected symbols or large clock differences before continuing.
+
+## 4. Train and backtest
+
+```powershell
+.\.venv\Scripts\python.exe train.py
+.\.venv\Scripts\python.exe backtest.py
+```
+
+Training discovers the history visible to the terminal, requests overlapping UTC ranges with `copy_rates_range`, checks both endpoints and counts, reduces failed chunks, deduplicates timestamps and removes the newest bar. The terminal and broker determine the earliest accessible date. History probes may report `-4` at the edge. Check the printed dates and count. If a rollover or incomplete range prevents verification, resynchronize the chart and rerun. At least 1,200 bars are used for indicator warm-up. Each chronological block must also have enough labeled examples.
+
+Training prints per-class precision and recall before execution filters. Both commands print trade count, win rate, profit factor, maximum drawdown, net return, annualized daily Sharpe and final equity after the execution filters. Profit factor is gross gains divided by absolute gross losses. Sharpe uses changes in broker-day closing equity, zero risk-free rate and a square-root-of-252 multiplier. An undefined ratio prints `nan`, or `inf` for profits with no losses.
+
+The atomic save to `models/xau_model.joblib` includes the calibrated estimator, ordered features, broker contract, split dates, configuration signature and held-out bars with causal features. The backtest can then run offline. **Load only artifacts you trained and trust.** Joblib files can execute code. Retrain after changes to the symbol, timeframe, clock settings, spread cap, ATR barriers, horizon or simulated slippage, and after changing feature logic or package versions.
+
+### Timing and labels
+
+- Candle times are opening times. The live feed reserves position zero for rollover detection. Only the deduplicated slice ending immediately before it reaches feature calculation. The newest bar is also excluded when the market is closed.
+- Features include log returns, volatility, Wilder-style ATR and RSI, EMA spreads, signed body and wick ratios, spread in points, a spread eligibility flag and broker-local cyclical time. Finite exponential weights limit history to the same input window used live.
+- A forecast after bar t can first enter at the open of t+1. For each of Buy and Sell, the target tests whether its ATR take-profit is reached before its stop within the next H bars. The first winning direction receives +1 or −1. Both losing, a tie or a timeout gives 0. A same-bar stop and profit collision counts as a stop. The last H samples have unknown targets and are excluded from classification.
+- After warm-up, the chronological blocks are approximately 65% fitting, 15% calibration and 20% testing. The last H candidate signals before each boundary are purged so their future windows cannot overlap the next block. The base LightGBM model is frozen before sigmoid calibration. No test labels participate in fitting, calibration or threshold selection.
+- The final test rows remain available to simulate trading and liquidation. Repeatedly tuning parameters against this report compromises its independence. Reserve a fresh later period for a new evaluation.
+
+### Execution assumptions
+
+Historical candles represent bid OHLC. Ask prices use the preceding completed bar's spread throughout each simulated bar. The backtester charges adverse slippage on entries, stop fills and market exits. A stop gap fills at the worse opening quote plus adverse slippage. A take-profit fills at its limit. Time exits occur at the next open after H bars. Remaining positions close at the end of the test. Entry across a missing interval is skipped.
+
+Sizing divides the equity risk budget by the per-lot loss at the rounded stop, including estimated stop slippage and commission. The contract supplies tick size and tick value in account currency. Volumes round down to the permitted grid, cap at the maximum and skip below the minimum. Broker stop distances are checked.
+
+Historical tick values and contract rules use the training-time snapshot. The simulator samples equity at opens and closes, so it can miss intrabar drawdown. It cannot reconstruct tick order, true historical ask prices, financing, margin calls, changing FX conversion rates, liquidity, requotes or latency. Compare results with demo fills and stress higher costs.
+
+## 5. Run in dry mode first
+
+Keep `DRY_RUN=True`. Leave the MT5 terminal connected and run the following command.
+
+```powershell
+.\.venv\Scripts\python.exe bot.py
+```
+
+Expect the startup mode to read **paper**. Inspect `logs/bot.log` or use a second PowerShell window in this folder.
+
+```powershell
+Get-Content .\logs\bot.log -Tail 30 -Wait
+```
+
+The runner polls about once per second when connected. It claims each new closed timestamp in SQLite before inference and skips stale bars. A crash can therefore skip a signal. Paper mode logs proposed requests and reads actual terminal exposure. It creates no virtual positions and never calls `order_send`. For simulated portfolio results use the backtester.
+
+**Ctrl+C** stops polling. Existing positions remain open. Their broker-side SL and TP remain in effect if accepted, while time exits require an active bot and terminal.
+
+## 6. Validate order execution on demo
+
+1. Stop the bot. Recheck your demo account number and permissions from step 1. Set `MT5_LOGIN` to that account, set `DRY_RUN=False`, and run `mt5_client.py` again. Confirm the intended server, login and contract.
+2. Start `bot.py` and verify **live** mode. This means real API submissions, including when connected to a demo server. A funded account can lose money immediately.
+3. Compare the first qualifying order with the logged volume, side, SL, TP, ticket and magic number in MT5. Inspect the execution price and eventual exit. Verify the session, spread, one-entry limit and restart behavior. Use a dedicated account or symbol, especially on netting accounts where unrelated trades can merge. Run only one copy for each account and magic number across machines.
+4. Restore `DRY_RUN=True` when finished and disable external trading permissions if no longer needed. Before any funded deployment, repeat the diagnostics, training and evaluation on the intended broker server. The bot checks the trained server, currency, symbol and price grid.
+
+### Recovery and monitoring
+
+- Reads and order checks retry through bounded initialization attempts. API errors include `last_error()`. The broker's trade retcode and comment explain order rejections. Filling choices use the symbol bitmask and only allow RETURN outside Market Execution. Every send requires a successful `order_check`.
+- The daily stop blocks new entries for the rest of the broker day. It leaves broker protection and timed exit logic active. It tracks total account equity, including unrelated trades and cash flows, from the first observation each day. Outages can hide interim equity peaks. Paper and live state are separate. Preserve the `state` directory across restarts.
+- An uncertain send, partial fill or failed reconciliation halts the process with a persistent marker. Immediately check MT5 **Toolbox → Trade** and **History**, including open orders, actual volume and protective levels. Resolve unexpected exposure manually. Once you have reconciled the account, use the command below with the same login, mode and magic number. It clears only the pending marker and exits. Start the bot separately afterward.
+- Protect the logs, model and state directory. Monitor terminal connectivity, available margin, log rotation and process exits. Never rely on an automatic restart to resolve uncertain exposure.
+
+```powershell
+.\.venv\Scripts\python.exe bot.py --acknowledge-reconciled
+```
+
+Official references include [MT5 Python integration](https://www.mql5.com/en/docs/python_metatrader5), [bar ranges and UTC](https://www.mql5.com/en/docs/python_metatrader5/mt5copyratesrange_py), [order filling policies](https://www.mql5.com/en/docs/constants/tradingconstants/orderproperties#enum_order_type_filling) and [trade validation](https://www.mql5.com/en/docs/python_metatrader5/mt5ordercheck_py).
