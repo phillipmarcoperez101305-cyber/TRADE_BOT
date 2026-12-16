@@ -8,8 +8,8 @@ Gold CFDs are leveraged. A stop may fill beyond its trigger. The risk budget and
 
 1. Install **64-bit CPython 3.11** from [python.org](https://www.python.org/downloads/windows/) with the Python launcher. Python 3.12 x64 is also suitable. Install your broker's **MetaTrader 5 desktop terminal** on the same Windows computer. The official MT5 Python extension needs Windows.
 2. Open MT5. Choose **File → Login to Trade Account** and sign in to your broker's demo server with a trading password. Confirm the account number, server and moving quotes during market hours. Keep the terminal running under the same Windows user as Python.
-3. Open **View → Market Watch** (Ctrl+M). Right-click the list and select **Show All**. Locate your gold contract, right-click **Specification** and check its quote digits, tick size, lot limits and trading hours. Open **Chart Window** and choose **M15**.
-4. Open **Tools → Options** (Ctrl+O) → **Charts**. Set **Max bars in chart** to **Unlimited**, press **OK**, then restart MT5. If that build lacks Unlimited, use the largest accepted value. Disable chart auto-scroll temporarily and press **Home** repeatedly to request older bars. Wait for synchronization. Increasing this limit may require considerable memory.
+3. Open **View → Market Watch** (Ctrl+M). Press **Ctrl+U** to open Symbols, search for your exact gold contract and choose **Show Symbol** if hidden. Close Symbols. In Market Watch, right-click the contract, choose **Specification** and check its quote digits, tick size, lot limits and trading hours. Open **Chart Window** and choose **M15**.
+4. Open **Tools → Options** (Ctrl+O) → **Charts**. Start with **Max bars in chart** set to **50,000**, press **OK**, then restart MT5. For more history, increase the limit in stages or select **Unlimited** if memory permits. Disable chart auto-scroll temporarily and press **Home** repeatedly to request older bars. Wait for synchronization. Increasing this limit may require considerable memory.
 5. For demo order testing, open **Tools → Options → Expert Advisors**. Check **Allow algorithmic trading** and clear **Disable automated trading via external Python API**. Click **OK**, then enable **Algo Trading** on the main toolbar (Ctrl+E). Confirm the enabled icon. These permissions allow order transmission from external processes. You can leave them disabled during data collection and dry runs.
 6. Enable automatic clock synchronization in Windows. The bot checks quote age and the time since the new candle opened.
 
@@ -51,6 +51,10 @@ Copy the example only on first setup. Process environment variables take precede
 ```
 
 The tests use fabricated candles and a fake API, including simulated disconnections and orders. Outputs from those tests have no investment significance. The second command is read-only and uses the actual terminal. Compare the selected symbol, account, broker clock, current candle opening time, spread, point size, lot step and quote age to MT5. During active trading the quote age should be close to zero. Investigate stale quotes, unexpected symbols or large clock differences before continuing.
+
+### If MT5 reports error −3 during symbol selection
+
+MT5 could not allocate memory for the request. Close unused charts and reduce **Max bars in chart** to **50,000** or **10,000**, then exit and reopen MT5. Make sure the exact gold name shown on the chart is visible in Market Watch and set `MT5_SYMBOL` in `.env` to that name. With multiple terminals, set `MT5_PATH` to the intended terminal64.exe. Run `mt5_client.py` again before training. The client skips selection for a visible symbol. If the error persists, check Windows Task Manager → Performance → Memory and the latest MT5 Toolbox → Journal messages.
 
 ## 4. Train and backtest
 

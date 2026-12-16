@@ -26,7 +26,13 @@ class BrokerError(RuntimeError):
 class APIError(BrokerError):
     def __init__(self, method: str, code: int):
         self.method, self.code = method, code
-        super().__init__(f"{method} failed ({code})")
+        detail = f"{method} failed ({code})"
+        if code == -3:
+            detail += (
+                " MT5 reported insufficient memory. Close unused charts, set Max bars in "
+                "chart to 50000, restart MT5, and show your exact MT5_SYMBOL in Market Watch."
+            )
+        super().__init__(detail)
 
 
 class UncertainExecution(BrokerError):
@@ -172,16 +178,20 @@ class MT5Client:
     def __enter__(self) -> Self:
         self.connect()
         try:
-            names = {x.name.casefold(): x.name for x in self.call("symbols_get")}
             candidates = [self.cfg.mt5_symbol]
             if self.cfg.mt5_symbol.upper() in ("XAUUSD", "XAUUSDM", "GOLD"):
                 candidates += ["XAUUSD", "XAUUSDm", "GOLD"]
+            # Request only relevant symbols. A full broker catalog can be very large.
+            group = ",".join(dict.fromkeys(candidates))
+            names = {x.name.casefold(): x for x in self.call("symbols_get", group=group)}
             for name in dict.fromkeys(candidates):
-                actual = names.get(name.casefold())
-                if actual:
-                    self.call("symbol_select", actual, True)
-                    self.symbol = actual
-                    log.info("Selected %s on %s", actual, self.identity)
+                info = names.get(name.casefold())
+                if info is not None:
+                    if not info.visible:
+                        log.info("Adding %s to Market Watch", info.name)
+                        self.call("symbol_select", info.name, True)
+                    self.symbol = info.name
+                    log.info("Using %s on %s", self.symbol, self.identity)
                     return self
             raise BrokerError(
                 f"No matching gold symbol among {candidates}. Set MT5_SYMBOL explicitly."
@@ -212,10 +222,13 @@ class MT5Client:
                 args = (self.cfg.mt5_path,) if self.cfg.mt5_path else ()
                 self._raw("initialize", *args, timeout=15000)
                 self._verify()
-                if self.symbol:
+                if self.symbol and not self._raw("symbol_info", self.symbol).visible:
                     self._raw("symbol_select", self.symbol, True)
                 return
-            except BrokerError:
+            except BrokerError as exc:
+                if isinstance(exc, APIError) and exc.code == -3:
+                    self.shutdown()
+                    raise
                 log.exception("Connection attempt %d failed", attempt + 1)
                 self.shutdown()
                 if attempt == 3:
@@ -232,7 +245,11 @@ class MT5Client:
                 if name == "account_info":
                     return account
                 return self._raw(name, *args, **kwargs)
-            except BrokerError:
+            except BrokerError as exc:
+                # Reinitializing cannot repair an allocation failure. Let history
+                # requests shrink their chunk or pass the error to the operator.
+                if isinstance(exc, APIError) and exc.code == -3:
+                    raise
                 if attempt == 2:
                     raise
                 self.connect()
@@ -261,6 +278,8 @@ class MT5Client:
                 bars = self._raw("copy_rates_from_pos", self.symbol, self.tf, pos, 1)
                 return int(bars[0]["time"]) if len(bars) else None
             except BrokerError as exc:
+                if isinstance(exc, APIError) and exc.code == -3:
+                    raise
                 if (
                     pos
                     and isinstance(exc, APIError)
@@ -451,4 +470,7 @@ def diagnostics() -> None:
 
 
 if __name__ == "__main__":
-    diagnostics()
+    try:
+        diagnostics()
+    except BrokerError as exc:
+        raise SystemExit(str(exc)) from None

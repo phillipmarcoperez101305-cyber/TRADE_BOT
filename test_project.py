@@ -65,6 +65,8 @@ class FakeAPI:
             maxbars=100000, connected=True, trade_allowed=True, tradeapi_disabled=False
         )
         self.info = NS(
+            name="XAUUSDm",
+            visible=True,
             point=0.01,
             trade_tick_size=0.01,
             trade_tick_value=1.0,
@@ -85,7 +87,7 @@ class FakeAPI:
         self.terminal_info = Mock(return_value=self.terminal)
         self.account_info = Mock(return_value=self.account)
         self.last_error = Mock(return_value=(-4, "no history"))
-        self.symbols_get = Mock(return_value=[NS(name="XAUUSDm")])
+        self.symbols_get = Mock(return_value=[self.info])
         self.symbol_info = Mock(return_value=self.info)
         self.symbol_select = Mock(return_value=True)
         self.positions_get = Mock(return_value=())
@@ -196,6 +198,38 @@ class TestBroker(unittest.TestCase):
         self.client.__enter__()
         self.addCleanup(self.client.shutdown)
 
+    def test_visible_symbol_skips_select_on_start_and_reconnect(self):
+        self.api.symbols_get.assert_called_once_with(group="XAUUSD,XAUUSDm,GOLD")
+        self.api.symbol_select.return_value = False
+        self.client.connect()
+        self.api.symbol_select.assert_not_called()
+
+    def test_hidden_symbol_still_selected(self):
+        api = FakeAPI()
+        api.info.visible = False
+        with MT5Client(CFG, api):
+            api.symbol_select.assert_called_once_with("XAUUSDm", True)
+
+    def test_allocation_failure_does_not_retry_selection(self):
+        api = FakeAPI()
+        api.info.visible = False
+        api.symbol_select.return_value = False
+        api.last_error.return_value = (-3, "Terminal: Out of memory")
+        with self.assertRaisesRegex(BrokerError, "insufficient memory"):
+            with MT5Client(CFG, api):
+                self.fail("Selection failed")
+        api.symbol_select.assert_called_once_with("XAUUSDm", True)
+        api.initialize.assert_called_once()
+        api.shutdown.assert_called_once()
+
+    def test_custom_symbol_exact_match(self):
+        api = FakeAPI()
+        api.info.name = "XAUUSD.a"
+        with MT5Client(replace(CFG, mt5_symbol="XAUUSD.a"), api) as client:
+            api.symbols_get.assert_called_once_with(group="XAUUSD.a")
+            self.assertEqual(client.symbol, "XAUUSD.a")
+            api.symbol_select.assert_not_called()
+
     def test_history_and_forming_bar(self):
         self.api.max_chunk = 180
         self.api.bars.close[-1] = -999
@@ -241,7 +275,7 @@ class TestBroker(unittest.TestCase):
             self.api.info.trade_exemode = 1
             self.assertEqual(client.fillings(self.api.info), [2])
             self.api.info.filling_mode = 3
-            self.api.symbol_info.side_effect = [None, self.api.info]
+            self.api.symbol_info.side_effect = [None, self.api.info, self.api.info]
             self.api.order_check.side_effect = [
                 NS(retcode=10030, comment="fill"),
                 NS(retcode=0, comment="ok"),
@@ -251,12 +285,12 @@ class TestBroker(unittest.TestCase):
                 client.submit({}, lambda _: None)
             self.assertGreaterEqual(self.api.initialize.call_count, 3)
             self.api.order_send.assert_called_once_with({"type_filling": 1})
+            self.api.symbol_info.side_effect = None
             self.api.order_send.reset_mock()
             self.api.order_check.side_effect = [NS(retcode=10016, comment="bad stops")]
-            with self.assertRaises(BrokerError):
+            with self.assertRaisesRegex(BrokerError, "bad stops"):
                 client.submit({}, lambda _: None)
             self.api.order_send.assert_not_called()
-        self.api.symbol_info.side_effect = None
         with self.assertRaises(BrokerError):
             self.client.submit({}, lambda _: None)
 
