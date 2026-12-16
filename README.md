@@ -31,7 +31,7 @@ Copy the example only on first setup. Process environment variables take precede
 | Setting | How to choose it |
 |---|---|
 | `MT5_SYMBOL`, `MT5_TIMEFRAME` | Defaults are XAUUSD and M15. The wrapper tries the configured gold name first, then XAUUSD, XAUUSDm and GOLD. Enter a custom name such as XAUUSD.a exactly. Fixed intervals M1 through D1 supported by MT5 are listed in config.py. |
-| `MT5_PATH`, `MT5_LOGIN` | When several terminals are installed, set a full path such as `C:\Program Files\MetaTrader 5\terminal64.exe`. Enter the intended account number for an identity check. It is required when dry run is off. |
+| `MT5_PATH`, `MT5_LOGIN` | When several terminals are installed, set a full path such as `C:\Program Files\MetaTrader 5\terminal64.exe`. Enter the intended account number for an identity check. The general bot.py execution mode requires this setting. The demo launcher can pin the verified demo login automatically. |
 | `BROKER_TIMEZONE` | Set the IANA timezone whose local time and daylight-saving schedule match the server. The default assumes UTC. Check against Market Watch. |
 | `MT5_TIMESTAMP_SHIFT_HOURS` | Leave at 0 for UTC epochs. If raw quote times are consistently two hours ahead of UTC, set 2 to subtract two hours before conversion. The shift applies to bars, ticks and position times. A fixed correction cannot model a changing raw timestamp offset. Verify historical alignment around DST changes before using such feeds. |
 | `SESSION_START_HOUR`, `SESSION_END_HOUR` | Broker-local integer hours, start inclusive, end exclusive. 0 and 24 allow all hours. 22 and 4 span midnight. |
@@ -103,12 +103,35 @@ The runner polls about once per second when connected. It claims each new closed
 
 **Ctrl+C** stops polling. Existing positions remain open. Their broker-side SL and TP remain in effect if accepted, while time exits require an active bot and terminal.
 
-## 6. Validate order execution on demo
+## 6. Send orders to a demo account only
 
-1. Stop the bot. Recheck your demo account number and permissions from step 1. Set `MT5_LOGIN` to that account, set `DRY_RUN=False`, and run `mt5_client.py` again. Confirm the intended server, login and contract.
-2. Start `bot.py` and verify **live** mode. This means real API submissions, including when connected to a demo server. A funded account can lose money immediately.
-3. Compare the first qualifying order with the logged volume, side, SL, TP, ticket and magic number in MT5. Inspect the execution price and eventual exit. Verify the session, spread, one-entry limit and restart behavior. Use a dedicated account or symbol, especially on netting accounts where unrelated trades can merge. Run only one copy for each account and magic number across machines.
-4. Restore `DRY_RUN=True` when finished and disable external trading permissions if no longer needed. Before any funded deployment, repeat the diagnostics, training and evaluation on the intended broker server. The bot checks the trained server, currency, symbol and price grid.
+Use `demo.py` for demo execution. Leave `DRY_RUN=True` in the file and shell. Stop other bot processes, sign in to the intended demo account and check both trading permissions from step 1. Do not switch accounts while running. The launcher verifies MT5's demo account type, pins the login and server, and checks the account again before sending. Use a dedicated terminal and a unique magic number. A trade request and an MT5 account change cannot be made atomic from Python.
+
+Run this check during market hours. It checks the model, terminal permissions, account type, symbol, candle clock and quote freshness without placing orders.
+
+```powershell
+.\.venv\Scripts\python.exe demo.py
+```
+
+After **DEMO CHECK PASSED**, choose one command. The first command runs the strategy at your configured confidence threshold.
+
+```powershell
+.\.venv\Scripts\python.exe demo.py --start
+```
+
+The optional execution test below uses a one-third cutoff for this session. This allows any winning Buy or Sell class through the probability filter. It can generate many demo orders, especially when a model favors one direction. Hold, spread, session, position, drawdown, freshness and sizing checks still apply. No order is forced. This tests plumbing and fills. It does not establish that the strategy is profitable.
+
+```powershell
+.\.venv\Scripts\python.exe demo.py --start --execution-test
+```
+
+Both start commands enable actual simulated broker orders only for the running demo process. They cap the sizing budget at 0.5% of demo equity per trade or the configured risk, whichever is smaller, and limit the strategy to one open position. They preserve your .env and model. Look for **DEMO ORDERS ENABLED**. Entries are evaluated on fresh closed candles. Check **Toolbox → Trade** and **History** against `logs/bot.log`. Ctrl+C stops polling and leaves positions open. Time exits require the bot to remain running. Disable external trading permissions when finished.
+
+If you receive an uncertain submission, follow the reconciliation procedure below. Use `demo.py --acknowledge-reconciled` for this launcher, then start it separately.
+
+### General execution mode
+
+The separate `bot.py` entry point supports funded accounts. It requires `DRY_RUN=False` and an explicit `MT5_LOGIN` for order transmission. Keep these settings disabled for demo.py. Recheck account, permissions, symbol and model provenance before any funded deployment. The trained server, currency, symbol and price grid must match, and losses can exceed the intended risk.
 
 ### Recovery and monitoring
 
