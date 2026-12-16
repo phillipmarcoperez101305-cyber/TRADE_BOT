@@ -137,6 +137,18 @@ Both start commands enable actual simulated broker orders only for the running d
 
 If you receive an uncertain submission, follow the reconciliation procedure below. Use `demo.py --acknowledge-reconciled` for this launcher, then start it separately.
 
+### Understand skipped demo entries
+
+A successful order preflight checks the sample request only. On each new signal, a wider ATR stop can push even the broker's minimum lot over the current risk budget. The log separates `Skipped sizing` (equity, budget and minimum-volume loss including costs), `Skipped invalid stops` (quote, barriers and required distance) and invalid ATR. The strategy does not round up to force a trade.
+
+For a previous Sell signal you can estimate the calculation without sending or checking an order. Use the UTC **bar opening time** from the signal line and the approximate account equity in account currency. Replace both example values for your own signal. Omitting `--equity` uses current equity.
+
+```powershell
+.\.venv\Scripts\python.exe mt5_client.py --explain-sell 2026-01-05T10:00:00Z --equity 3000
+```
+
+The estimate uses completed history through that candle, the closing bid, current symbol specifications and the demo risk cap. It cannot recover an unrecorded entry tick or historical changes to the contract. This diagnostic requires a demo account and `DRY_RUN=True`.
+
 ### General execution mode
 
 The separate `bot.py` entry point supports funded accounts. It requires `DRY_RUN=False` and an explicit `MT5_LOGIN` for order transmission. Keep these settings disabled for demo.py. Recheck account, permissions, symbol and model provenance before any funded deployment. The trained server, currency, symbol and price grid must match, and losses can exceed the intended risk.

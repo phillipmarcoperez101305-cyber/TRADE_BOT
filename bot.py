@@ -283,11 +283,38 @@ class Runner:
             return
         price = tick.ask if side == 1 else tick.bid
         atr = float(x.atr_14.iat[0])
+        if not math.isfinite(atr) or atr <= 0:
+            log.warning("Skipped invalid ATR %.6f", atr)
+            return
         sl, tp = spec.levels(side, price, atr, cfg)
         account = self.account()
-        volume = spec.lots(account.equity, abs(price - sl), cfg)
-        if not volume or atr <= 0 or not spec.valid_stops(side, tick.bid, tick.ask, sl, tp):
-            log.warning("Skipped invalid stops or sub-minimum risk budget")
+        distance = abs(price - sl)
+        volume = spec.lots(account.equity, distance, cfg)
+        valid = spec.valid_stops(side, tick.bid, tick.ask, sl, tp)
+        if not volume:
+            log.warning(
+                "Skipped sizing | equity %.2f %s | budget %.4f | minimum %.8g lot risks %.4f | "
+                "ATR %.6f | stop distance %.6f | entry %s | SL %s",
+                account.equity,
+                account.currency,
+                account.equity * cfg.risk_per_trade,
+                spec.volume_min,
+                float(spec.loss_per_lot(distance, cfg)) * spec.volume_min,
+                atr,
+                distance,
+                price,
+                sl,
+            )
+        if not valid:
+            log.warning(
+                "Skipped invalid stops | bid %s | ask %s | SL %s | TP %s | required distance %.8f",
+                tick.bid,
+                tick.ask,
+                sl,
+                tp,
+                max(spec.tick_size, spec.stops_points * spec.point),
+            )
+        if not volume or not valid:
             return
         if not self.state.locked and self.fresh_bar():
             self.execute(side, price, volume, sl=sl, tp=tp)

@@ -7,7 +7,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from typing import Any, Self
@@ -89,6 +89,17 @@ class Contract:
             )
         return result
 
+    def loss_per_lot(self, distance: float, cfg: Settings) -> Decimal:
+        """Stop loss in account currency per lot including slippage and commission."""
+        # Subtracting two quoted floats can turn e.g. 14.97 into 14.970000000000255.
+        # Remove representational noise only near a valid quoted price increment.
+        quoted = round(distance, self.digits)
+        if quoted > 0 and abs(distance - quoted) <= min(1e-10, self.tick_size * 1e-6):
+            distance = quoted
+        slip = Decimal(str(self.point)) * cfg.slippage_points
+        ticks = (Decimal(str(distance)) + slip) / Decimal(str(self.tick_size))
+        return ticks * Decimal(str(self.tick_loss)) + Decimal(str(cfg.commission_per_lot))
+
     def lots(self, equity: float, distance: float, cfg: Settings) -> float:
         """Round risk down. Reject a trade if its minimum lot would exceed the budget."""
         if (
@@ -98,14 +109,16 @@ class Contract:
             or distance <= 0
         ):
             return 0.0
-        loss = (
-            distance + cfg.slippage_points * self.point
-        ) / self.tick_size * self.tick_loss + cfg.commission_per_lot
-        cap = Decimal(str(min(self.volume_max, equity * cfg.risk_per_trade / loss)))
-        minimum, step = Decimal(str(self.volume_min)), Decimal(str(self.volume_step))
-        if cap < minimum:
+        loss = self.loss_per_lot(distance, cfg)
+        budget = Decimal(str(equity)) * Decimal(str(cfg.risk_per_trade))
+        minimum = Decimal(str(self.volume_min))
+        step = Decimal(str(self.volume_step))
+        maximum = Decimal(str(self.volume_max))
+        remaining = budget - minimum * loss
+        if remaining < 0:
             return 0.0
-        return float(minimum + ((cap - minimum) // step) * step)
+        steps = min((maximum - minimum) // step, remaining // (step * loss))
+        return float(minimum + steps * step)
 
     def levels(self, side: int, price: float, atr: float, cfg: Settings) -> tuple[float, float]:
         """Round barriers outwards to the tradable tick grid."""
@@ -510,7 +523,74 @@ def check_demo_order(client: MT5Client) -> None:
     print("ORDER CHECK PASSED. No order sent.")
 
 
-def diagnostics(*, check_order: bool = False) -> None:
+def explain_demo_sell(client: MT5Client, bar: str, equity: float | None = None) -> None:
+    """Reconstruct the stop budget from a logged UTC candle, without order APIs."""
+    from features import WARMUP, build_features
+
+    cfg = replace(client.cfg, risk_per_trade=min(client.cfg.risk_per_trade, 0.005))
+    account = client.call("account_info")
+    mode = getattr(client.api, "ACCOUNT_TRADE_MODE_DEMO", None)
+    if not cfg.dry_run or mode is None or getattr(account, "trade_mode", None) != mode:
+        raise BrokerError("Use the demo account with DRY_RUN=True for this check.")
+    when = pd.Timestamp(bar)
+    if when.tz is None:
+        raise BrokerError("Use the logged candle opening time including Z or +00:00.")
+    when = when.tz_convert("UTC")
+    _, current = client.recent(1)
+    if when >= current:
+        raise BrokerError("This candle is not closed.")
+    end = int(when.timestamp()) + cfg.shift
+    raw = client.call(
+        "copy_rates_range",
+        client.symbol,
+        client.tf,
+        datetime.fromtimestamp(end - 3 * WARMUP * cfg.seconds, UTC),
+        datetime.fromtimestamp(end, UTC),
+    )
+    closed = rates_frame(raw, cfg).loc[:when].tail(WARMUP)
+    if len(closed) < WARMUP or closed.index[-1] != when:
+        raise BrokerError(
+            "Signal candle or warm-up history unavailable. Check chart history and timezone."
+        )
+    atr = float(build_features(closed, cfg).atr_14.iat[-1])
+    if not math.isfinite(atr) or atr <= 0:
+        raise BrokerError("Invalid ATR on the signal candle.")
+    spec = client.contract()
+    # For on-grid prices the ATR stop distance is independent of entry price,
+    # apart from rounding. Use the last closed bid as an estimate.
+    bid = float(closed.close.iat[-1])
+    sl, tp = spec.levels(-1, bid, atr, cfg)
+    distance = abs(sl - bid)
+    balance = account.equity if equity is None else equity
+    if not math.isfinite(balance) or balance <= 0:
+        raise BrokerError("Provide a positive equity amount.")
+    volume = spec.lots(balance, distance, cfg)
+    risk = spec.loss_per_lot(distance, cfg) * Decimal(str(spec.volume_min))
+    print(
+        f"Demo Sell estimate | {client.symbol} | {when} | ATR {atr:.6f} | stop distance {distance:.6f}"
+    )
+    print(
+        f"Equity {balance:.2f} {account.currency} | budget {balance * cfg.risk_per_trade:.4f} | "
+        f"estimated risk at {spec.volume_min:g} lot {risk:.4f}"
+    )
+    print("Sizing:", f"{volume:g} lot allowed" if volume else "below minimum volume")
+    max_ask = bid + cfg.max_spread_points * spec.point
+    zero_ok = spec.valid_stops(-1, bid, bid, sl, tp)
+    max_ok = spec.valid_stops(-1, bid, max_ask, sl, tp)
+    if zero_ok and max_ok:
+        print("Stops: valid throughout the configured spread range.")
+    elif not zero_ok and sl - bid < max(spec.tick_size, spec.stops_points * spec.point) - 1e-10:
+        print("Stops: stop-loss too close even at zero spread.")
+    else:
+        print("Stops: need the original bid/ask to evaluate the broker limits.")
+    print(
+        "Uses the candle close and current contract. Original tick and equity were not logged. No order sent."
+    )
+
+
+def diagnostics(
+    *, check_order: bool = False, sell_bar: str | None = None, equity: float | None = None
+) -> None:
     """Print read-only account, time and contract checks without creating orders."""
     from zoneinfo import ZoneInfo
 
@@ -519,6 +599,9 @@ def diagnostics(*, check_order: bool = False) -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     cfg = load_settings()
     with MT5Client(cfg) as client:
+        if sell_bar is not None:
+            explain_demo_sell(client, sell_bar, equity)
+            return
         if check_order:
             check_demo_order(client)
             return
@@ -551,12 +634,26 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser(description="Read-only MT5 checks.")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument(
+        "--explain-sell",
+        metavar="UTC_BAR",
+        help="Estimate a closed demo Sell signal's stop risk without order APIs.",
+    )
     parser.add_argument(
+        "--equity",
+        type=float,
+        help="Use the approximate equity at signal time rather than current equity.",
+    )
+    actions.add_argument(
         "--check-order",
         action="store_true",
         help="Run order_check on a demo account. Does not send any order.",
     )
+    args = parser.parse_args()
+    if args.equity is not None and args.explain_sell is None:
+        parser.error("--equity requires --explain-sell")
     try:
-        diagnostics(check_order=parser.parse_args().check_order)
-    except BrokerError as exc:
+        diagnostics(check_order=args.check_order, sell_bar=args.explain_sell, equity=args.equity)
+    except (BrokerError, ValueError) as exc:
         raise SystemExit(str(exc)) from None

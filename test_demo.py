@@ -2,7 +2,10 @@
 
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
@@ -11,7 +14,7 @@ import numpy as np
 
 from bot import Runner
 from demo import DemoClient, DemoSafetyError, demo_settings, run_demo
-from mt5_client import BrokerError
+from mt5_client import BrokerError, explain_demo_sell
 from test_project import CFG, SPEC, FakeAPI
 
 
@@ -116,6 +119,58 @@ class TestDemo(unittest.TestCase):
             self.assertTrue(client.cfg.dry_run)
         self.api.order_send.assert_called_once()
         self.assertEqual(self.api.order_send.call_args.args[0]["type"], self.api.ORDER_TYPE_SELL)
+
+    def test_exact_budget_and_one_tick_over(self):
+        cfg = demo_settings(CFG, 42, False)
+        self.assertEqual(SPEC.lots(3000.0, 3650.51 - 3635.54, cfg), 0.01)
+        self.assertEqual(SPEC.lots(3000.0, 3650.52 - 3635.54, cfg), 0.0)
+        self.assertEqual(SPEC.lots(2999.99, 3650.51 - 3635.54, cfg), 0.0)
+        self.assertEqual(SPEC.lots(3000.0, 14.97, replace(cfg, commission_per_lot=1)), 0.0)
+        self.assertEqual(SPEC.lots(3000.0, 14.96, replace(cfg, commission_per_lot=1)), 0.01)
+
+    def test_historical_diagnostic_no_order_calls(self):
+        # Only the signal candle and earlier completed bars may feed the estimate.
+        cfg = replace(CFG, mt5_timestamp_shift_hours=2)
+        when = datetime.fromtimestamp(self.api.now - 2 * 900 - cfg.shift, UTC).isoformat()
+        self.api.bars.close[-2:] = float("nan")
+        log = StringIO()
+        with DemoClient(cfg, self.api) as client, redirect_stdout(log):
+            explain_demo_sell(client, when, 3000.0)
+            with self.assertRaisesRegex(BrokerError, "not closed"):
+                explain_demo_sell(
+                    client, datetime.fromtimestamp(self.api.now - cfg.shift, UTC).isoformat()
+                )
+        self.assertIn("budget 15.0000", log.getvalue())
+        self.assertIn("No order sent", log.getvalue())
+        self.api.order_check.assert_not_called()
+        self.api.order_send.assert_not_called()
+
+    def test_under_minimum_explains_budget(self):
+        self.api.account.equity = 3000.0
+        self.api.info.trade_tick_value = 100.0
+        with (
+            DemoClient(CFG, self.api) as client,
+            patch.object(Runner, "run", Runner.poll),
+            self.assertLogs("xau", level="WARNING") as logs,
+        ):
+            run_demo(client, self.data, start=True, execution_test=True)
+        output = " ".join(logs.output)
+        self.assertIn("budget 15.0000 | minimum 0.01 lot risks", output)
+        self.assertNotIn("invalid stops", output)
+        self.api.order_send.assert_not_called()
+
+    def test_stop_failure_is_distinct(self):
+        self.api.info.trade_stops_level = 10000
+        with (
+            DemoClient(CFG, self.api) as client,
+            patch.object(Runner, "run", Runner.poll),
+            self.assertLogs("xau", level="WARNING") as logs,
+        ):
+            run_demo(client, self.data, start=True, execution_test=True)
+        output = " ".join(logs.output)
+        self.assertIn("Skipped invalid stops", output)
+        self.assertNotIn("Skipped sizing", output)
+        self.api.order_send.assert_not_called()
 
     def test_normal_threshold_blocks_weak_signal(self):
         with DemoClient(CFG, self.api) as client, patch.object(Runner, "run", Runner.poll):
