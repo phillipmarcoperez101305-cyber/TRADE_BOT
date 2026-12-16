@@ -145,3 +145,23 @@ The separate `bot.py` entry point supports funded accounts. It requires `DRY_RUN
 ```
 
 Official references include [MT5 Python integration](https://www.mql5.com/en/docs/python_metatrader5), [bar ranges and UTC](https://www.mql5.com/en/docs/python_metatrader5/mt5copyratesrange_py), [order filling policies](https://www.mql5.com/en/docs/constants/tradingconstants/orderproperties#enum_order_type_filling) and [trade validation](https://www.mql5.com/en/docs/python_metatrader5/mt5ordercheck_py).
+
+## 7. Research win rate without changing the demo
+
+Run `winrate.py` in the project folder with your existing model. The default command is offline. It does not send orders, edit settings, change the model or update the demo process.
+
+```powershell
+.\.venv\Scripts\python.exe winrate.py
+```
+
+The baseline matches the demo execution test with one position, risk capped at 0.5%, and a one-third confidence cutoff. The study compares nine cutoffs with and without directional EMA20/50/200 alignment. It keeps the configured stop, target, spread cap and holding period. Selection uses the first 60% of stored test bars minus one holding horizon. Each simulation starts flat and liquidates at the end. Only profitable candidates with at least 100 trades and profit factor above one are eligible. The Wilson lower score ranks win rates while penalizing small samples. It cannot account for strategy selection or dependence among trades. If no rule qualifies, the script evaluates the baseline and reports the fallback.
+
+The last 40% compares the selected rule with the demo, Buy-only and Sell-only controls, plus additional slippage. Non-wins include breakeven trades. Mean payoffs can be unavailable when profit factor is undefined or exactly one. Check net profit, average losses and drawdown alongside win rate. A 90% observed rate is a research target and carries no promise for future trades.
+
+If you previously reviewed results on these candles, this comparison is exploratory. To simulate on closed bars after the saved model's final test timestamp, keep the same model and settings and run the following command once enough new history has accumulated. It requires the same MT5 server and price grid and uses the original contract snapshot. It does not read executed deals or calculate your actual demo account performance.
+
+```powershell
+.\.venv\Scripts\python.exe winrate.py --forward
+```
+
+Avoid retuning based on later results. Treat fewer than 100 forward trades as inconclusive. New periods can still have different trading conditions and costs.
