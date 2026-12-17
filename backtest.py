@@ -3,7 +3,7 @@
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import joblib
 import numpy as np
@@ -61,7 +61,24 @@ def load_artifact(cfg: Settings, path: Path = MODEL) -> dict[str, Any]:
     return data
 
 
-def simulate(test: pd.DataFrame, signals: np.ndarray, cfg: Settings, spec: Contract) -> Report:
+class SimulationEvents(Protocol):
+    """Optional observer and entry guard. It never sees future prices."""
+
+    def closed(
+        self, position: Position, price: float, when: pd.Timestamp, net: float, reason: str
+    ) -> None: ...
+    def allow(self, when: pd.Timestamp, equity: float) -> bool: ...
+    def mark(self, when: pd.Timestamp, equity: float) -> None: ...
+
+
+def simulate(
+    test: pd.DataFrame,
+    signals: np.ndarray,
+    cfg: Settings,
+    spec: Contract,
+    *,
+    events: SimulationEvents | None = None,
+) -> Report:
     """Act at t+1 using only the forecast, ATR and spread known through close t."""
     if (
         len(test) < 2
@@ -91,13 +108,17 @@ def simulate(test: pd.DataFrame, signals: np.ndarray, cfg: Settings, spec: Contr
             for p in positions
         )
 
-    def settle(p: Position, price: float) -> None:
+    bar = pd.Timedelta(seconds=cfg.seconds)
+
+    def settle(p: Position, price: float, when: pd.Timestamp, reason: str) -> None:
         nonlocal balance
         change = p.side * (price - p.price)
         net = spec.pnl(change, p.lots) - p.lots * cfg.commission_per_lot
         realized.append(net)
         balance += net
         positions.remove(p)
+        if events is not None:
+            events.closed(p, price, when, net, reason)
 
     def observe(equity: float) -> None:
         nonlocal peak, drawdown, day_peak, locked
@@ -115,15 +136,15 @@ def simulate(test: pd.DataFrame, signals: np.ndarray, cfg: Settings, spec: Contr
         for p in positions.copy():
             quote = bid if p.side == 1 else ask
             if p.side * (quote - p.sl) <= 0:
-                settle(p, quote - p.side * slip)
+                settle(p, quote - p.side * slip, times[i], "gap stop")
             elif p.side * (quote - p.tp) >= 0:
-                settle(p, p.tp)
+                settle(p, p.tp, times[i], "gap target")
             elif i - p.opened >= cfg.horizon_bars:
-                settle(p, quote - p.side * slip)
+                settle(p, quote - p.side * slip, times[i], "timeout")
         equity = mark(bid, ask)
         observe(equity)
         side = int(signals[i - 1])
-        contiguous = times[i] - times[i - 1] == pd.Timedelta(seconds=cfg.seconds)
+        contiguous = times[i] - times[i - 1] == bar
         if (
             side
             and not locked
@@ -132,6 +153,7 @@ def simulate(test: pd.DataFrame, signals: np.ndarray, cfg: Settings, spec: Contr
             and spreads[i - 1] <= cfg.max_spread_points
             and atr[i - 1] > 0
             and len(positions) < (cfg.max_open_trades if spec.hedging else 1)
+            and (events is None or events.allow(times[i], equity))
         ):
             price = (ask if side == 1 else bid) + side * slip
             sl, tp = spec.levels(side, price, atr[i - 1], cfg)
@@ -143,14 +165,16 @@ def simulate(test: pd.DataFrame, signals: np.ndarray, cfg: Settings, spec: Contr
             worst = low[i] if p.side == 1 else high[i] + shift
             best = high[i] if p.side == 1 else low[i] + shift
             if p.side * (worst - p.sl) <= 0:
-                settle(p, p.sl - p.side * slip)
+                settle(p, p.sl - p.side * slip, times[i] + bar, "stop")
             elif p.side * (best - p.tp) >= 0:
-                settle(p, p.tp)
+                settle(p, p.tp, times[i] + bar, "target")
             elif i == len(test) - 1:
-                settle(p, close[i] + shift - p.side * slip)
+                settle(p, close[i] + shift - p.side * slip, times[i] + bar, "end")
         ending = mark(close[i], close[i] + spread)
         observe(ending)
         daily[day] = ending
+        if events is not None:
+            events.mark(times[i] + bar, ending)
         if ending <= 0:
             break
     series = pd.Series([cfg.initial_equity, *daily.values()], dtype=float).pct_change().dropna()

@@ -6,3 +6,5 @@ models/
 logs/
 state/
 *.pyc
+reports/
+backups/

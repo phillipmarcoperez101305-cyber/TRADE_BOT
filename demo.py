@@ -69,9 +69,10 @@ def run_demo(
     start: bool = False,
     execution_test: bool = False,
     acknowledge: bool = False,
+    runner_type: type[Runner] = Runner,
 ) -> None:
     """Validate the terminal and model before allowing the existing Runner to poll."""
-    if (execution_test and not start) or (acknowledge and start):
+    if (execution_test and (not start or runner_type is not Runner)) or (acknowledge and start):
         raise DemoSafetyError("Invalid demo action.")
     account = client.call("account_info")
     cfg = client.cfg
@@ -143,17 +144,23 @@ def run_demo(
                 cfg.max_spread_points,
             )
             if not start:
-                log.info("DEMO CHECK PASSED. Order transmission is off. Use --start to run.")
+                log.info("DEMO CHECK PASSED. Order transmission is off.")
+                if runner_type is Runner:
+                    log.info("Use --start to run the original demo.")
+                else:
+                    log.info("Use v2.py paper to log the strategy without sending orders.")
                 return
             client.cfg = demo_settings(cfg, account.login, execution_test)
             try:
-                log.warning(
-                    "DEMO ORDERS ENABLED | risk %.2f%% | max positions 1 | minimum probability %.4f | %s",
-                    client.cfg.risk_per_trade * 100,
-                    client.cfg.min_probability,
-                    "execution test" if execution_test else "configured threshold",
-                )
-                Runner(client, data, state).run()
+                runner = runner_type(client, data, state)
+                if runner_type is Runner:
+                    log.warning(
+                        "DEMO ORDERS ENABLED | risk %.2f%% | max positions 1 | minimum probability %.4f | %s",
+                        client.cfg.risk_per_trade * 100,
+                        client.cfg.min_probability,
+                        "execution test" if execution_test else "configured threshold",
+                    )
+                runner.run()
             finally:
                 client.cfg = cfg
         finally:

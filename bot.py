@@ -76,6 +76,14 @@ class State:
             self.day, self.peak, self.locked = day, peak, locked
         return locked
 
+    def latch(self) -> None:
+        """Keep new entries disabled for the remainder of the observed broker day."""
+        if not self.day:
+            raise BrokerError("Observe equity before latching the daily stop")
+        with self.db:
+            self.db.execute("UPDATE strategy SET locked=1")
+        self.locked = True
+
     def claim(self, stamp: int) -> bool:
         """Persist before inference. On crashes a skipped trade is safer than a duplicate."""
         if stamp <= self.candle:
@@ -92,6 +100,8 @@ class State:
 
 
 class Runner:
+    order_comment = "xau-ml"
+
     def __init__(self, client: MT5Client, data: dict, state: State):
         self.client, self.cfg, self.data, self.state = client, client.cfg, data, state
         self.zone = ZoneInfo(self.cfg.broker_timezone)
@@ -170,7 +180,7 @@ class Runner:
             price=float(price),
             deviation=self.cfg.deviation_points,
             magic=self.cfg.magic_number,
-            comment="xau-ml",
+            comment=self.order_comment,
             type_time=api.ORDER_TIME_GTC,
             **extra,
         )
@@ -203,8 +213,15 @@ class Runner:
             raise UncertainExecution(
                 "Unexpected post-trade exposure. Review positions and deals."
             )
+        self.on_reconciled(request, result)
         self.state.mark("")
         log.info("Reconciled order=%s deal=%s", result.order, result.deal)
+
+    def on_reconciled(self, request: dict, result: Any) -> None:
+        """Record proof of execution before clearing the pending submission marker."""
+        log.info(
+            "Verified %s order=%s", "exit" if "position" in request else "entry", result.order
+        )
 
     def expire(self, positions: list, closed: pd.DataFrame) -> None:
         """Close only the strategy's exact tickets after H observed trading bars."""
@@ -221,6 +238,23 @@ class Runner:
             )
             if self.cfg.dry_run:
                 self.paper_expired.add(p.ticket)
+
+    def forecast(self) -> tuple[int, float]:
+        """Return the side and ATR for the completed, already claimed signal bar."""
+        cfg = self.cfg
+        x = build_features(self.closed, cfg).tail(1)
+        if x[FEATURES].isna().any().any():
+            raise BrokerError("Insufficient feature warm-up")
+        signals, probs = decisions(self.data["model"], x, cfg)
+        side = int(signals[0])
+        log.info(
+            "Signal bar=%s side=%+d confidence=%.5f spread_ok=%s",
+            x.index[0],
+            side,
+            probs[0],
+            bool(x.spread_ok.iat[0]),
+        )
+        return side, float(x.atr_14.iat[0])
 
     def poll(self) -> None:
         if self.state.pending:
@@ -255,18 +289,7 @@ class Runner:
         ):
             log.info("Skipped stale or non-contiguous candle %s", self.closed.index[-1])
             return
-        x = build_features(self.closed, cfg).tail(1)
-        if x[FEATURES].isna().any().any():
-            raise BrokerError("Insufficient feature warm-up")
-        signals, probs = decisions(self.data["model"], x, cfg)
-        side = int(signals[0])
-        log.info(
-            "Signal bar=%s side=%+d confidence=%.5f spread_ok=%s",
-            x.index[0],
-            side,
-            probs[0],
-            bool(x.spread_ok.iat[0]),
-        )
+        side, atr = self.forecast()
         if (
             not side
             or self.state.locked
@@ -275,14 +298,13 @@ class Runner:
             return
         spec = self.client.contract()
         if not self.eligible(spec):
-            log.info("Entry blocked by existing exposure")
+            log.info("Entry blocked by exposure or risk checks")
             return
         tick = self.tick()
         if tick.ask - tick.bid > cfg.max_spread_points * spec.point + 1e-10:
             log.info("Spread exceeds limit")
             return
         price = tick.ask if side == 1 else tick.bid
-        atr = float(x.atr_14.iat[0])
         if not math.isfinite(atr) or atr <= 0:
             log.warning("Skipped invalid ATR %.6f", atr)
             return

@@ -1,6 +1,10 @@
 # XAU/USD trading with MetaTrader 5
 
-This project trains a three-class LightGBM model on completed broker candles, measures performance on a later period and runs the same features against MT5. Start with a **demo account**. The default `DRY_RUN=True` logs proposed orders without sending requests to the trade server.
+**[Start here for V2 demo trading](V2.md)**. V2 adds separate Buy and Sell models, closed H1 and H4 confirmation, M15 momentum, four walk-forward tests, position-level demo results and a loss cooldown. Use the upgrade instructions if you already have the original project. For a fresh setup, complete steps 1 to 3 here and then follow the V2 guide. Keep the original bot stopped during a switch.
+
+## Original strategy and shared setup
+
+V1 trains a three-class LightGBM model on completed broker candles, measures performance on a later period and runs the same features against MT5. Start with a **demo account**. The default `DRY_RUN=True` logs proposed orders without sending requests to the trade server.
 
 Gold CFDs are leveraged. A stop may fill beyond its trigger. The risk budget and drawdown threshold cannot guarantee a maximum loss. No trained model, performance claim or credentials are included.
 
@@ -15,7 +19,7 @@ Gold CFDs are leveraged. A stop may fill beyond its trigger. The risk budget and
 
 ## 2. Install and configure
 
-Extract the archive. Open PowerShell **inside the xau_mt5 folder** containing `train.py`. These commands use the virtual environment directly and work without activating it.
+Extract the archive. Open PowerShell **inside the extracted project folder** containing `train.py`. These commands use the virtual environment directly and work without activating it.
 
 ```powershell
 py -3.11 -m venv .venv
@@ -55,6 +59,8 @@ The tests use fabricated candles and a fake API, including simulated disconnecti
 ### If MT5 reports error −3 during symbol selection
 
 MT5 could not allocate memory for the request. Close unused charts and reduce **Max bars in chart** to **50,000** or **10,000**, then exit and reopen MT5. Make sure the exact gold name shown on the chart is visible in Market Watch and set `MT5_SYMBOL` in `.env` to that name. With multiple terminals, set `MT5_PATH` to the intended terminal64.exe. Run `mt5_client.py` again before training. The client skips selection for a visible symbol. If the error persists, check Windows Task Manager → Performance → Memory and the latest MT5 Toolbox → Journal messages.
+
+**For V2, continue with [train and review](V2.md#train-and-review).** The remaining steps apply to V1.
 
 ## 4. Train and backtest
 
