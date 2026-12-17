@@ -89,9 +89,13 @@ def aggregate(deals: list[Any], client: MT5Client, opened: set[int]) -> list[Clo
         if not math.isfinite(net):
             raise BrokerError("Invalid execution P/L")
         side = 1 if entries[0].type == api.DEAL_TYPE_BUY else -1
-        label = {"xau-v2": "V2", "xau-v3": "V3", "xau-v4": "V4", "xau-v5": "V5"}.get(
-            getattr(entries[0], "comment", ""), "earlier/other"
-        )
+        label = {
+            "xau-v2": "V2",
+            "xau-v3": "V3",
+            "xau-v4": "V4",
+            "xau-v5": "V5",
+            "xau-v5-forward": "V5-forward",
+        }.get(getattr(entries[0], "comment", ""), "earlier/other")
         results.append(
             Closed(pid, side, stamp(entries[0]), stamp(exits[-1]), size, net, "MT5", label)
         )

@@ -67,6 +67,7 @@ class V4Runner(V2Runner):
     """Manage only xau-v4 positions and refuse any entry following a failed replay."""
 
     validate_model = staticmethod(validate)
+    require_qualification = True
     version = "V4"
     order_comment = "xau-v4"
     logger = log
@@ -74,7 +75,8 @@ class V4Runner(V2Runner):
     def __init__(self, client: DemoClient, data: dict, state: State):
         super().__init__(client, data, state)
         verify_account(client, data)
-        self.blocked = self.validate_model(data, self.cfg, self.policy)
+        self.rejection_reasons = self.validate_model(data, self.cfg, self.policy)
+        self.blocked = bool(self.rejection_reasons) and self.require_qualification
         self.managed = None
         self.signal = 0
         if self.blocked and not self.cfg.dry_run:

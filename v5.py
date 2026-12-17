@@ -1,4 +1,4 @@
-"""XAU/USD V5. Only run and start can send orders, exclusively on a qualified MT5 demo."""
+"""XAU/USD V5. Demo orders via run/start after qualification or explicit forward testing."""
 
 from __future__ import annotations
 
@@ -12,14 +12,14 @@ from config import ROOT, Settings
 from demo import DemoClient, DemoSafetyError
 from mt5_client import BrokerError
 from v2 import launch_model, settings, status
-from v2_model import Policy
+from v2_model import BAR, SIDE, Policy
 from v2_review import export
-from v2_risk import history
+from v2_risk import history, report_sides
 from v4 import V4Runner, train
 from v4_research import months, validation_summary
 from v5_paper import monitor, pnl
 from v5_research import MODEL, OUTPUT, fit, load_v5, validate
-from v5_strategy import decisions, entries, score
+from v5_strategy import KEYS, decisions, entries, score
 
 log = logging.getLogger("xau.v5")
 
@@ -32,6 +32,9 @@ class V5Runner(V4Runner):
     logger = log
     validate_model = staticmethod(validate)
 
+    def active_setups(self) -> list[str]:
+        return self.data["selected"]
+
     def forecast(self) -> tuple[int, float]:
         self.signal = 0
         stamp = self.closed.index[-1]
@@ -43,7 +46,7 @@ class V5Runner(V4Runner):
         if not row.ready:
             log.info("Hold | incomplete M15/H1/H4 or indicator history")
             return 0, 0.0
-        self.signal = int(decisions(frame, self.data["selected"], self.policy)[0])
+        self.signal = int(decisions(frame, self.active_setups(), self.policy)[0])
         log.info(
             "V5 %s | %s %s %s | ADX %.1f ATR ratio %.2f | Buy %.4f Sell %.4f | spread %.1f | side %+d",
             stamp,
@@ -58,6 +61,35 @@ class V5Runner(V4Runner):
             self.signal,
         )
         return self.signal, float(row.atr_14)
+
+
+class ForwardRunner(V5Runner):
+    """Continuous demo experiment. Structural checks and every execution guard still apply."""
+
+    version = "V5-forward"
+    order_comment = "xau-v5-forward"
+    require_qualification = False
+
+    @classmethod
+    def execution_thresholds(cls, data: dict) -> dict:
+        if data["reasons"]:
+            return {s: data["policy"]["floor"] for s in SIDE}
+        return super().execution_thresholds(data)
+
+    def active_setups(self) -> list[str]:
+        return list(KEYS) if self.rejection_reasons else super().active_setups()
+
+    def run(self) -> None:
+        if self.cfg.dry_run or self.client.identity != (self.data["login"], self.data["server"]):
+            raise DemoSafetyError("Expected an armed and verified demo session.")
+        _, current = self.client.recent(1)
+        log.warning(
+            "V5 EXPERIMENTAL DEMO | %s | setups %s | next scheduled M15 close %s | Ctrl+C to stop",
+            "historical checks FAILED" if self.rejection_reasons else "historical checks passed",
+            ", ".join(self.active_setups()),
+            current + BAR,
+        )
+        super().run()
 
 
 def explain(data: dict) -> None:
@@ -121,6 +153,15 @@ def dispatch(action: str, cfg: Settings, policy: Policy, data: dict) -> None:
     if cfg.mt5_login and cfg.mt5_login != data["login"]:
         raise DemoSafetyError("Unexpected V5 demo login")
     pinned = replace(cfg, mt5_login=data["login"])
+    if action == "forward":
+        if not cfg.dry_run or not cfg.mt5_login:
+            raise DemoSafetyError("Use forward --login with your demo number and DRY_RUN=True.")
+        if reasons:
+            log.warning(
+                "Standard V5 blocked. Explicit demo experiment will use all four ML setups. Demo losses are possible."
+            )
+        launch_model("start", pinned, policy, data, ForwardRunner, OUTPUT)
+        return
     if action == "run":
         action = "paper" if reasons else "start"
     if action == "paper":
@@ -146,10 +187,17 @@ def main() -> None:
             "check",
             "run",
             "start",
+            "forward",
             "acknowledge-reconciled",
         ],
     )
-    action = parser.parse_args().action
+    parser.add_argument(
+        "--login", type=int, help="Pin the intended demo account for forward testing."
+    )
+    args = parser.parse_args()
+    action = args.action
+    if args.login is not None and (action != "forward" or args.login <= 0):
+        parser.error("--login requires forward and a positive demo login number.")
     for name in ("logs", "state"):
         (ROOT / name).mkdir(exist_ok=True)
     logging.basicConfig(
@@ -165,11 +213,30 @@ def main() -> None:
     cfg = settings("V5")
     configured = Policy.load()
     policy = replace(configured, min_trades=max(30, configured.min_trades))
+    if action == "forward":
+        if args.login and cfg.mt5_login and cfg.mt5_login != args.login:
+            raise DemoSafetyError("Requested demo login differs from MT5_LOGIN.")
+        cfg = replace(cfg, mt5_login=args.login or cfg.mt5_login)
+        if not cfg.mt5_login:
+            raise DemoSafetyError("Specify your intended demo account number using --login.")
+        with single_instance(ROOT / "state" / "v5-paper.lock"):
+            if MODEL.exists():
+                data = load_v5(cfg, policy)
+            else:
+                print("No local V5 model. Training on the verified demo feed first.", flush=True)
+                data = train(cfg, policy, version="V5", trainer=fit, destination=MODEL)
+            dispatch(action, cfg, policy, data)
+        return
     if action == "deals":
         with DemoClient(cfg) as client:
             status(client, policy, "V5", OUTPUT)
+            trades = history(client)
+            forward = [t for t in trades if t.strategy == ForwardRunner.version]
+            print("V5-forward only | opening deal tagged xau-v5-forward")
+            report_sides(forward)
+            export(months(forward, cfg.broker_timezone), OUTPUT / "forward_monthly.csv")
             export(
-                months([t for t in history(client) if t.strategy == "V5"], cfg.broker_timezone),
+                months([t for t in trades if t.strategy == "V5"], cfg.broker_timezone),
                 OUTPUT / "demo_monthly.csv",
             )
         return

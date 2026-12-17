@@ -25,7 +25,7 @@ from train import save
 from v2_model import BAR
 from v2_risk import aggregate
 from v4_research import COSTS
-from v5 import V5Runner, dispatch
+from v5 import ForwardRunner, V5Runner, dispatch
 from v5_paper import Monitor, ledger, summarize
 from v5_research import FORMAT, fit, funnel, load_v5, selection, validate, verdict
 from v5_strategy import FEATURES, KEYS, decisions, entries, levels, session_flags
@@ -229,6 +229,119 @@ class Execution(unittest.TestCase):
         for k in ("high", "close"):
             self.api.bars[k][-2] += 1
         self.api.bars.close[-1] = np.nan
+
+    def forward(self, data: dict, login: int = 42) -> None:
+        """Pass through the same launcher, preflight and runner used on Windows."""
+
+        def ticks(runner):
+            runner.poll()
+            runner.poll()
+
+        with (
+            patch.dict("sys.modules", {"MetaTrader5": self.api}),
+            patch("demo.ROOT", self.root),
+            patch("v5.OUTPUT", self.root),
+            patch.object(Runner, "run", ticks),
+            redirect_stdout(io.StringIO()),
+        ):
+            dispatch("forward", replace(C, mt5_login=login), RULE, data)
+
+    def test_forward_no_selection_sends_one_checked_demo_order(self):
+        data = fixture(True)
+        data["selected"] = []
+        for row in data["evidence"]:
+            if row["candidate"] == "portfolio":
+                row.update(
+                    by_setup={},
+                    signals=0,
+                    trades=0,
+                    net_return=0,
+                    final_equity=3000,
+                    profit_factor=float("nan"),
+                )
+            else:
+                row.update(net_return=-0.03, profit_factor=0.9, final_equity=2910)
+        data["reasons"], data["thresholds"] = verdict([], data["evidence"], RULE)
+
+        def fill(payload):
+            self.api.order_check.assert_called_once_with(payload)
+            self.assertEqual(payload["comment"], "xau-v5-forward")
+            self.assertLess(payload["sl"], payload["price"])
+            self.assertGreater(payload["tp"], payload["price"])
+            self.assertLessEqual(
+                float(SPEC.loss_per_lot(payload["price"] - payload["sl"], C)) * payload["volume"],
+                15.0001,
+            )
+            self.api.positions_get.return_value = [
+                NS(**payload, ticket=55, identifier=55, time=self.api.now)
+            ]
+            return NS(retcode=10009, order=55, deal=56)
+
+        self.api.order_send.side_effect = fill
+        self.forward(data)
+        self.forward(data)
+        self.api.order_send.assert_called_once()
+        self.assertTrue(validate(data, C, RULE))
+        self.assertEqual(data["thresholds"], {1: None, -1: None})
+        self.assertEqual(data["selected"], [])
+        items = [deal(55, 0, 0), deal(55, 1, 1, 7.0)]
+        items[0].comment = "xau-v5-forward"
+        self.assertEqual(aggregate(items, self.client, set())[0].strategy, "V5-forward")
+
+    def test_forward_keeps_probability_and_blocked_direction_rules(self):
+        data = fixture(True)
+        data["models"][1].predict_proba.return_value = np.array([[0.9, 0.1]])
+        self.forward(data)
+        self.api.order_check.assert_not_called()
+        self.api.order_send.assert_not_called()
+        self.client.cfg = demo_settings(C, 42, False)
+        state = State(":memory:")
+        self.addCleanup(state.db.close)
+        self.assertEqual(
+            ForwardRunner(self.client, fixture(), state).active_setups(), ["Buy breakout"]
+        )
+        self.assertEqual(ForwardRunner(self.client, data, state).active_setups(), list(KEYS))
+
+    def test_forward_malformed_evidence_or_login_refused(self):
+        for login in (0, 43):
+            with self.assertRaises(DemoSafetyError):
+                self.forward(fixture(True), login)
+        data = fixture(True)
+        data["evidence"].pop()
+        with self.assertRaises(ValueError):
+            self.forward(data)
+        self.api.account.trade_mode = 2
+        with self.assertRaises(DemoSafetyError):
+            self.forward(fixture(True))
+        self.api.order_send.assert_not_called()
+
+    def test_forward_account_switch_after_check_stops_send(self):
+        def switch(payload):
+            self.api.account.trade_mode = 2
+            return NS(retcode=0, comment="Done")
+
+        self.api.order_check.side_effect = switch
+        with self.assertRaises(DemoSafetyError):
+            self.forward(fixture(True))
+        self.api.order_check.assert_called_once()
+        self.api.order_send.assert_not_called()
+
+    def test_forward_cannot_take_over_standard_trade(self):
+        self.api.positions_get.return_value = [
+            NS(symbol="XAUUSDm", magic=C.magic_number, comment="xau-v5")
+        ]
+        with self.assertRaises(DemoSafetyError):
+            self.forward(fixture(True))
+        self.api.order_send.assert_not_called()
+
+    def test_forward_respects_loss_cooldown(self):
+        now = pd.Timestamp.now(tz="UTC") - pd.Timedelta(minutes=10)
+        self.api.history_deals_get.return_value = [
+            deal(pid, j, j, -12.0 * j, stamp=now) for pid in (11, 12) for j in (0, 1)
+        ]
+        self.forward(fixture(True))
+        self.api.order_check.assert_not_called()
+        self.api.order_send.assert_not_called()
 
     def test_demo_qualified_once_on_closed_breakout(self):
         def fill(payload):

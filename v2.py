@@ -184,12 +184,17 @@ class V2Runner(Runner):
                 raise BrokerError(f"Entry does not match the confirmed {self.version} signal.")
         super().guard(request)
 
+    @classmethod
+    def execution_thresholds(cls, data: dict) -> dict:
+        """Return thresholds for this runner without changing the saved test decision."""
+        return data["thresholds"]
+
     def run(self) -> None:
         self.logger.warning(
             f"{self.version} %s | risk %.2f%% | one position | %s",
             "PAPER ONLY" if self.cfg.dry_run else "DEMO ORDERS ENABLED",
             self.cfg.risk_per_trade * 100,
-            describe(self.data["thresholds"]),
+            describe(self.execution_thresholds(self.data)),
         )
         super().run()
 
@@ -235,7 +240,8 @@ def launch_model(
     version = runner_type.version
     with DemoClient(cfg) as client:
         verify_model(client, data)
-        print(f"{version} | " + describe(data["thresholds"]))
+        floors = runner_type.execution_thresholds(data)
+        print(f"{version} | " + describe(floors))
         if command == "acknowledge-reconciled":
             run_demo(client, data, acknowledge=True)
             return
@@ -262,7 +268,7 @@ def launch_model(
             )
         if not own:
             status(client, policy, version, folder)
-        if all(t is None for t in data["thresholds"].values()):
+        if all(t is None for t in floors.values()):
             print("No new entries allowed. Validation did not qualify either side.")
             if command == "start" and not own:
                 raise DemoSafetyError(

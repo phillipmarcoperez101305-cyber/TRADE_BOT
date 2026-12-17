@@ -1,6 +1,6 @@
 # XAU/USD trading with MetaTrader 5
 
-**[V5 guide for Windows and MT5 demo accounts](V5.md)**. V5 tests Buy and Sell breakouts and retests independently. It reports results by session and compares five benchmarks. Use **v5.py train** for research and **v5.py paper** for simulated P/L. **v5.py run** trains, then automatically starts demo execution if the checks pass or switches to paper monitoring after a strategy rejection. Keep **DRY_RUN=True** for V5.
+**[V5 guide for Windows and MT5 demo accounts](V5.md)**. V5 tests Buy and Sell breakouts and retests independently. It reports results by session and compares five benchmarks. Use **v5.py train** for research and **v5.py paper** for simulated P/L. **v5.py run** trains, then automatically starts demo execution if the checks pass or switches to paper monitoring after a strategy rejection. The separate [forward command](V5.md#ongoing-experimental-mt5-demo-orders) can place ongoing experimental demo trades even after failed profitability tests. Keep **DRY_RUN=True** for V5.
 
 **[V4 guide for MT5 demo accounts](V4.md)**. Train on broker M15 candles with trend and pullback entries, broker spread estimates, break-even and trailing stops, monthly reports and a final profitability check before demo startup. The **run** command can place demo orders automatically after passing the checks. Use **train** for research only. V1 through V3 remain available.
 
