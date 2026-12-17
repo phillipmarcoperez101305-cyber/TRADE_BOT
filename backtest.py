@@ -80,8 +80,9 @@ def simulate(
     *,
     events: SimulationEvents | None = None,
     adjust: Callable | None = None,
+    open_positions: list[Position] | None = None,
 ) -> Report:
-    """Act at t+1 using only the forecast, ATR and spread known through close t."""
+    """Act on the prior close. Supply an output list to mark open paper trades without liquidation."""
     if (
         len(test) < 2
         or len(test) != len(signals)
@@ -173,7 +174,7 @@ def simulate(
                 settle(p, p.sl - p.side * slip, times[i] + bar, "stop")
             elif p.side * (best - p.tp) >= 0:
                 settle(p, p.tp, times[i] + bar, "target")
-            elif i == len(test) - 1:
+            elif i == len(test) - 1 and open_positions is None:
                 settle(
                     p,
                     (close[i] if p.side == 1 else ask_close[i]) - p.side * slip,
@@ -187,6 +188,8 @@ def simulate(
             events.mark(times[i] + bar, ending)
         if ending <= 0:
             break
+    if open_positions is not None:
+        open_positions[:] = positions
     series = pd.Series([cfg.initial_equity, *daily.values()], dtype=float).pct_change().dropna()
     sd = series.std()
     sharpe = float(math.sqrt(252) * series.mean() / sd) if sd > 0 else math.nan

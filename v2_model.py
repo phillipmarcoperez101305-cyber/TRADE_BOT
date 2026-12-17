@@ -184,7 +184,12 @@ def outcomes(
 
 
 def fit_pair(
-    frame: pd.DataFrame, labels: dict[int, pd.Series], train: slice, calibration: slice
+    frame: pd.DataFrame,
+    labels: dict[int, pd.Series],
+    train: slice,
+    calibration: slice,
+    *,
+    features: list[str] = NAMES,
 ) -> dict[int, Any]:
     """Calibrate frozen binary models on a later, disjoint time interval."""
     models = {}
@@ -198,7 +203,7 @@ def fit_pair(
             y = labels[side].loc[rows.index].dropna().astype(int)
             if len(y) < 200 or y.nunique() != 2 or y.value_counts().min() < 15:
                 raise ValueError(f"Insufficient {name} observations. Load more M15 history.")
-            return rows.loc[y.index, NAMES], y
+            return rows.loc[y.index, features], y
 
         xt, yt = block(train)
         xc, yc = block(calibration)
@@ -221,9 +226,11 @@ def fit_pair(
     return models
 
 
-def probabilities(frame: pd.DataFrame, models: dict[int, Any]) -> pd.DataFrame:
+def probabilities(
+    frame: pd.DataFrame, models: dict[int, Any], *, features: list[str] = NAMES
+) -> pd.DataFrame:
     result = frame.copy()
-    rows = result.loc[result.ready, NAMES]
+    rows = result.loc[result.ready, features]
     for side, name in SIDE.items():
         key = "p_" + name.lower()
         result[key] = np.nan

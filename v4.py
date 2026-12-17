@@ -7,8 +7,10 @@ import hashlib
 import logging
 import math
 import os
+from collections.abc import Callable
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -46,7 +48,7 @@ def verify_account(client: DemoClient, data: dict) -> None:
         data["currency"],
         data["symbol"],
     ):
-        raise DemoSafetyError("The demo account or instrument differs from V4 training.")
+        raise DemoSafetyError("The demo account or instrument differs from training.")
     spec = client.contract()
     for key in (
         "point",
@@ -64,6 +66,7 @@ def verify_account(client: DemoClient, data: dict) -> None:
 class V4Runner(V2Runner):
     """Manage only xau-v4 positions and refuse any entry following a failed replay."""
 
+    validate_model = staticmethod(validate)
     version = "V4"
     order_comment = "xau-v4"
     logger = log
@@ -71,11 +74,11 @@ class V4Runner(V2Runner):
     def __init__(self, client: DemoClient, data: dict, state: State):
         super().__init__(client, data, state)
         verify_account(client, data)
-        self.blocked = validate(data, self.cfg, self.policy)
+        self.blocked = self.validate_model(data, self.cfg, self.policy)
         self.managed = None
         self.signal = 0
         if self.blocked and not self.cfg.dry_run:
-            raise DemoSafetyError("V4 did not pass the final broker checks.")
+            raise DemoSafetyError(f"{self.version} did not pass the final broker checks.")
 
     def forecast(self) -> tuple[int, float]:
         self.signal = 0
@@ -107,13 +110,13 @@ class V4Runner(V2Runner):
     def guard(self, request: dict) -> None:
         if "position" not in request:
             if self.blocked or self.signal == 0:
-                raise BrokerError("No qualified V4 setup")
+                raise BrokerError(f"No qualified {self.version} setup")
         else:
             if not any(
                 p.ticket == request["position"] and p.comment == self.order_comment
                 for p in self.client.exposure()[0]
             ):
-                raise BrokerError("V4 exit ownership changed.")
+                raise BrokerError(f"{self.version} exit ownership changed.")
         super().guard(request)
 
     def adjust(self, p: Any, prior: float, atr: float) -> None:
@@ -199,7 +202,11 @@ class V4Runner(V2Runner):
             raise UncertainExecution("Stop update unconfirmed. Reconcile MT5 Trade and History.")
         self.state.mark("")
         log.info(
-            "Verified V4 stop | ticket %s | %s to %s | TP preserved %s", p.ticket, p.sl, new, p.tp
+            f"Verified {self.version} stop | ticket %s | %s to %s | TP preserved %s",
+            p.ticket,
+            p.sl,
+            new,
+            p.tp,
         )
 
     def expire(self, positions: list, closed: pd.DataFrame) -> None:
@@ -208,7 +215,7 @@ class V4Runner(V2Runner):
         if not current:
             return
         if len(current) != 1 or current[0].comment != self.order_comment:
-            raise DemoSafetyError("Unexpected V4 exposure. Review Trade.")
+            raise DemoSafetyError(f"Unexpected {self.version} exposure. Review Trade.")
         p = current[0]
         opened = pd.Timestamp(p.time - self.cfg.shift, unit="s", tz="UTC")
         if opened < closed.index[-self.cfg.horizon_bars] + BAR:
@@ -230,7 +237,14 @@ class V4Runner(V2Runner):
         self.adjust(p, prior, atr)
 
 
-def train(cfg: Settings, policy: Policy) -> dict:
+def train(
+    cfg: Settings,
+    policy: Policy,
+    *,
+    version: str = "V4",
+    trainer: Callable | None = None,
+    destination: Path | None = None,
+) -> dict:
     """Refuse to replace the deployed artifact during a running or unresolved session."""
     with DemoClient(cfg) as client:
         account = client.call("account_info")
@@ -254,16 +268,16 @@ def train(cfg: Settings, policy: Policy) -> dict:
             spec = client.contract()
             bars = client.history()
             cfg = replace(
-                cfg, initial_equity=float(os.getenv("V4_START_EQUITY") or account.balance)
+                cfg, initial_equity=float(os.getenv(f"{version}_START_EQUITY") or account.balance)
             )
             print(
-                f"V4 | {symbol} | {len(bars):,} closed M15 bars | {cfg.initial_equity:.2f} {account.currency}"
+                f"{version} | {symbol} | {len(bars):,} closed M15 bars | {cfg.initial_equity:.2f} {account.currency}"
             )
-            data = fit(
+            data = (trainer or fit)(
                 bars, cfg, policy, spec, symbol, account.server, account.currency, account.login
             )
             verify_account(client, data)
-            save(data, MODEL)
+            save(data, destination or MODEL)
             return data
 
 

@@ -165,18 +165,20 @@ def months(closed: list[Closed], zone: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["month", "side", *stats([])])
 
 
-def rejection(selected: list[str], evidence: list[dict], policy: Policy) -> list[str]:
+def rejection(
+    selected: list[str], evidence: list[dict], policy: Policy, *, keys: dict = KEYS
+) -> list[str]:
     """The last replay may veto the entire frozen strategy. It cannot tune a replacement."""
     if not selected:
         return ["No setup passed validation under both costs."]
-    if not set(selected) <= set(KEYS) or len(set(selected)) != len(selected):
-        raise ValueError("Unknown or duplicated V4 setup")
+    if not set(selected) <= set(keys) or len(set(selected)) != len(selected):
+        raise ValueError("Unknown or duplicated setup")
     reasons = []
     for cost in COSTS:
         for key in [*selected, "portfolio"]:
             rows = [r for r in evidence if r["cost"] == cost and r["candidate"] == key]
             if len(rows) != 1:
-                raise ValueError("V4 profitability evidence is missing or duplicated")
+                raise ValueError("Profitability evidence is missing or duplicated")
             row = rows[0]
             r = Report(**{f: row[f] for f in Report.__annotations__})
             if not passes(r, policy.min_trades):
