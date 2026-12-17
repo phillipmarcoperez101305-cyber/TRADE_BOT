@@ -1,6 +1,8 @@
 # XAU/USD trading with MetaTrader 5
 
-**[Start here for V2 demo trading](V2.md)**. V2 adds separate Buy and Sell models, closed H1 and H4 confirmation, M15 momentum, four walk-forward tests, position-level demo results and a loss cooldown. Use the upgrade instructions if you already have the original project. For a fresh setup, complete steps 1 to 3 here and then follow the V2 guide. Keep the original bot stopped during a switch.
+**[V3 setup and upgrade guide](V3.md)** — train on paired Dukascopy Bid and Ask CSVs, evaluate bullish, bearish and sideways periods and reserve recent MT5 history for a separate broker test. V3 runs on demo accounts only. To use an existing V2 folder follow the V3 updater steps. New installations can follow steps 1 to 3 below and then switch to V3.md.
+
+**[V2 demo trading](V2.md)**. V2 adds separate Buy and Sell models, closed H1 and H4 confirmation, M15 momentum, four walk-forward tests, position-level demo results and a loss cooldown. Use the upgrade instructions if you already have the original project. For a fresh setup, complete steps 1 to 3 here and then follow the V2 guide. Keep the original bot stopped during a switch.
 
 ## Original strategy and shared setup
 
@@ -60,7 +62,7 @@ The tests use fabricated candles and a fake API, including simulated disconnecti
 
 MT5 could not allocate memory for the request. Close unused charts and reduce **Max bars in chart** to **50,000** or **10,000**, then exit and reopen MT5. Make sure the exact gold name shown on the chart is visible in Market Watch and set `MT5_SYMBOL` in `.env` to that name. With multiple terminals, set `MT5_PATH` to the intended terminal64.exe. Run `mt5_client.py` again before training. The client skips selection for a visible symbol. If the error persists, check Windows Task Manager → Performance → Memory and the latest MT5 Toolbox → Journal messages.
 
-**For V2, continue with [train and review](V2.md#train-and-review).** The remaining steps apply to V1.
+**For V3, continue with [paired data](V3.md#2-get-bid-and-ask-data). For V2, continue with [train and review](V2.md#train-and-review).** The remaining steps apply to V1.
 
 ## 4. Train and backtest
 

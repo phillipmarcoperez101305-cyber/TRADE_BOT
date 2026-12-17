@@ -8,6 +8,7 @@ import logging
 import os
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -32,11 +33,11 @@ from v2_risk import history, report_sides, restriction
 log = logging.getLogger("xau.v2")
 
 
-def settings() -> Settings:
+def settings(version: str = "V2") -> Settings:
     cfg = load_settings()
     if not cfg.dry_run or cfg.mt5_timeframe != "M15":
         raise DemoSafetyError(
-            "V2 requires DRY_RUN=True and MT5_TIMEFRAME=M15. Check the shell and .env."
+            f"{version} requires DRY_RUN=True and MT5_TIMEFRAME=M15. Check the shell and .env."
         )
     return replace(cfg, risk_per_trade=min(cfg.risk_per_trade, 0.005), max_open_trades=1)
 
@@ -68,18 +69,20 @@ def verify_model(client: DemoClient, data: dict) -> None:
         data["contract"]["tick_size"],
     ):
         raise DemoSafetyError(
-            "Check symbol, server, currency and price grid against the V2 model."
+            "Check symbol, server, currency and price grid against the selected model."
         )
 
 
 class V2Runner(Runner):
     """Share the V1 transport, exposure lock, order journal and broker-side exits."""
 
+    version = "V2"
+    logger = log
     order_comment = "xau-v2"
 
     def __init__(self, client: DemoClient, data: dict, state: State):
         if not isinstance(client, DemoClient):
-            raise DemoSafetyError("V2 requires a demo-only client.")
+            raise DemoSafetyError(f"{self.version} requires a demo-only client.")
         super().__init__(client, data, state)
         self.policy = Policy(**data["policy"])
         with state.db:
@@ -120,7 +123,7 @@ class V2Runner(Runner):
             return False
         reason = self.protection()
         if reason:
-            log.warning("No entry | %s", reason)
+            self.logger.warning("No entry | %s", reason)
             return False
         return True
 
@@ -138,19 +141,21 @@ class V2Runner(Runner):
         self.signal = 0
         bar = self.closed.index[-1]
         if bar <= self.data["cutoff"]:
-            log.info(
+            self.logger.info(
                 "Waiting for a candle after the training snapshot ending %s", self.data["cutoff"]
             )
             return 0, 0.0
         frame = design(self.closed, self.cfg).tail(1)
         row = frame.iloc[0]
         if not row.ready:
-            log.info("Hold | missing complete H1/H4 candle or indicator history at %s", bar)
+            self.logger.info(
+                "Hold | missing complete H1/H4 candle or indicator history at %s", bar
+            )
             return 0, 0.0
         scored = probabilities(frame, self.data["models"])
         side = int(signals(scored, self.data["thresholds"], self.policy)[0])
-        log.info(
-            "V2 bar %s | M15 %+d H1 %+d H4 %+d | Buy %.4f Sell %.4f | spread_ok=%s | side=%+d",
+        self.logger.info(
+            f"{self.version} bar %s | M15 %+d H1 %+d H4 %+d | Buy %.4f Sell %.4f | spread_ok=%s | side=%+d",
             bar,
             row.m15,
             row.h1,
@@ -162,11 +167,13 @@ class V2Runner(Runner):
         )
         if not side:
             if not row.direction:
-                log.info("Hold | M15 momentum and confirmed H1/H4 trends disagree or are neutral")
+                self.logger.info(
+                    "Hold | M15 momentum and confirmed H1/H4 trends disagree or are neutral"
+                )
             elif self.data["thresholds"][int(row.direction)] is None:
-                log.info("Hold | direction disabled in validation")
+                self.logger.info("Hold | direction disabled in validation")
             else:
-                log.info("Hold | probability, edge or spread filter")
+                self.logger.info("Hold | probability, edge or spread filter")
         self.signal = side
         return side, float(row.atr_14)
 
@@ -174,12 +181,12 @@ class V2Runner(Runner):
         if "position" not in request:
             side = 1 if request["type"] == self.client.api.ORDER_TYPE_BUY else -1
             if side != getattr(self, "signal", 0):
-                raise BrokerError("Entry does not match the confirmed V2 signal.")
+                raise BrokerError(f"Entry does not match the confirmed {self.version} signal.")
         super().guard(request)
 
     def run(self) -> None:
-        log.warning(
-            "V2 %s | risk %.2f%% | one position | %s",
+        self.logger.warning(
+            f"{self.version} %s | risk %.2f%% | one position | %s",
             "PAPER ONLY" if self.cfg.dry_run else "DEMO ORDERS ENABLED",
             self.cfg.risk_per_trade * 100,
             describe(self.data["thresholds"]),
@@ -187,7 +194,9 @@ class V2Runner(Runner):
         super().run()
 
 
-def status(client: DemoClient, policy: Policy) -> None:
+def status(
+    client: DemoClient, policy: Policy, version: str = "V2", folder: Path = OUTPUT
+) -> None:
     """Report realized results for the configured magic including earlier versions."""
     account = client.call("account_info")
     trades = history(client)
@@ -195,15 +204,15 @@ def status(client: DemoClient, policy: Policy) -> None:
         f"{client.symbol} | {account.currency} | last 90 days | magic {client.cfg.magic_number} | all versions"
     )
     report_sides(trades)
-    print("V2 only | opening deal tagged xau-v2")
-    report_sides([t for t in trades if t.strategy == "V2"])
+    print(f"{version} only | opening deal tagged xau-{version.lower()}")
+    report_sides([t for t in trades if t.strategy == version])
     print(
         "Loss controls:",
         restriction(trades, pd.Timestamp.now(tz="UTC"), account.balance, client.cfg, policy)
         or "no active loss cooldown or realized loss limit",
     )
     print("The account equity stop and position checks also apply at entry.")
-    export(trade_table(trades), OUTPUT / "demo_closed.csv")
+    export(trade_table(trades), folder / "demo_closed.csv")
 
 
 def launch(command: str, cfg: Settings, policy: Policy) -> None:
@@ -211,9 +220,22 @@ def launch(command: str, cfg: Settings, policy: Policy) -> None:
     if command == "report":
         evaluate_v2(data, cfg, policy)
         return
+    launch_model(command, cfg, policy, data, V2Runner, OUTPUT)
+
+
+def launch_model(
+    command: str,
+    cfg: Settings,
+    policy: Policy,
+    data: dict,
+    runner_type: type[V2Runner],
+    folder: Path,
+) -> None:
+    """Keep the account lock and outstanding execution state shared by demo versions."""
+    version = runner_type.version
     with DemoClient(cfg) as client:
         verify_model(client, data)
-        print("V2 | " + describe(data["thresholds"]))
+        print(f"{version} | " + describe(data["thresholds"]))
         if command == "acknowledge-reconciled":
             run_demo(client, data, acknowledge=True)
             return
@@ -227,26 +249,26 @@ def launch(command: str, cfg: Settings, policy: Policy) -> None:
             with single_instance(base.with_suffix(".lock")):
                 state = State(base.with_suffix(".sqlite"))
                 try:
-                    V2Runner(client, data, state).run()
+                    runner_type(client, data, state).run()
                 finally:
                     state.db.close()
             return
         own, orders, _ = client.exposure()
         if orders or any(
-            p.symbol != client.symbol or p.comment != V2Runner.order_comment for p in own
+            p.symbol != client.symbol or p.comment != runner_type.order_comment for p in own
         ):
             raise DemoSafetyError(
                 "Prior positions or orders still use this magic. Check MT5 Trade before switching."
             )
         if not own:
-            status(client, policy)
+            status(client, policy, version, folder)
         if all(t is None for t in data["thresholds"].values()):
             print("No new entries allowed. Validation did not qualify either side.")
             if command == "start" and not own:
                 raise DemoSafetyError(
-                    "Use v2.py paper to observe signals. Neither direction qualified."
+                    f"Use {version.lower()}.py paper to observe signals. Neither direction qualified."
                 )
-        run_demo(client, data, start=command == "start", runner_type=V2Runner)
+        run_demo(client, data, start=command == "start", runner_type=runner_type)
 
 
 def main() -> None:

@@ -104,6 +104,7 @@ def choose(
             row = {"direction": name, "cutoff": cutoff, "signals": n, "eligible": False}
             rows.append(row)
             if n < policy.min_trades:
+                row["reason"] = "too few signals"
                 continue
             base, _ = run(validation, signal, cfg, spec, policy)
             row.update(
@@ -113,24 +114,27 @@ def choose(
                 profit_factor=base.profit_factor,
                 win_rate=base.win_rate,
             )
-            if (
-                base.trades < policy.min_trades
-                or base.net_return <= 0
-                or not base.profit_factor > 1
-            ):
+            if base.trades < policy.min_trades:
+                row["reason"] = "too few fills"
+                continue
+            if base.net_return <= 0 or not base.profit_factor > 1:
+                row["reason"] = "failed base profitability"
                 continue
             stress, _ = run(validation, signal, stressed(cfg), spec, policy)
             row.update(stress_return=stress.net_return, stress_trades=stress.trades)
             if stress.trades < policy.min_trades or stress.net_return <= 0:
+                row["reason"] = "failed higher slippage"
                 continue
             # Conservative net return relative to drawdown, with a fixed denominator floor.
             score = min(base.net_return, stress.net_return) / max(
                 0.01, base.max_drawdown, stress.max_drawdown
             )
-            row.update(eligible=True, score=score)
+            row.update(eligible=True, score=score, reason="qualified")
             if score > best:
                 thresholds[side] = cutoff
                 best = score
+    for row in rows:
+        row["selected"] = thresholds[1 if row["direction"] == "Buy" else -1] == row["cutoff"]
     return thresholds, rows
 
 
@@ -166,9 +170,12 @@ def fit_v2(
     symbol: str,
     server: str,
     currency: str,
+    *,
+    splits: list[tuple[slice, slice, slice, slice]] | None = None,
 ) -> dict[str, Any]:
     """Four true forward simulations plus a deployment refit never scored retroactively."""
-    splits = windows(len(bars), cfg.horizon_bars)
+    if splits is None:
+        splits = windows(len(bars), cfg.horizon_bars)
     frame = design(bars, cfg)
     labels = {s: outcomes(frame, s, cfg, spec) for s in SIDE}
     frames, fold_rows, grid_rows = [], [], []
@@ -266,9 +273,9 @@ def trade_table(trades: list[Closed]) -> pd.DataFrame:
 
 
 def evaluate_v2(
-    data: dict, cfg: Settings, policy: Policy, folder: Path = OUTPUT
+    data: dict, cfg: Settings, policy: Policy, folder: Path = OUTPUT, *, strategy: str = "V2"
 ) -> dict[str, Report]:
-    """Replay the four non-overlapping prediction windows as one account."""
+    """Replay non-overlapping prediction windows as one account."""
     frame = data["walk"]
     cfg = replace(cfg, initial_equity=data["initial_equity"])
     spec = Contract(**data["contract"])
@@ -281,8 +288,9 @@ def evaluate_v2(
     )
     summaries = {}
     records = []
+    breakdown = []
     for label, orders, settings in (
-        ("V2", side, cfg),
+        (strategy, side, cfg),
         ("Higher slippage", side, stressed(cfg)),
         ("Trend only", frame.direction.to_numpy(), cfg),
         ("Always Sell", np.full(len(frame), -1), cfg),
@@ -290,7 +298,18 @@ def evaluate_v2(
     ):
         result, journal = run(frame, orders, settings, spec, policy)
         summaries[label] = result
-        if label == "V2":
+        if "regime" in frame:
+            groups = {name: [] for name in ("bullish", "bearish", "sideways")}
+            for trade in journal.closed_trades:
+                groups[frame.at[trade.opened - BAR, "regime"]].append(trade)
+            for name, group in groups.items():
+                row = stats(group)
+                breakdown.append(
+                    dict(
+                        strategy=label, regime=name, bars=int((frame.regime == name).sum()), **row
+                    )
+                )
+        if label == strategy:
             primary = journal
         print(
             f"{label} | {result}" if result.trades else f"{label} | no trades, win rate undefined"
@@ -303,9 +322,19 @@ def evaluate_v2(
                 "blocked_by_cooldown_or_loss_limit": journal.blocked,
             }
         )
-    print("\nV2 results by entry direction")
+    print(f"\n{strategy} results by entry direction")
     report_sides(primary.closed_trades)
     trades = trade_table(primary.closed_trades)
+    extra = []
+    if breakdown:
+        extra = ["regime", "spread"]
+        trades["signal_regime"] = [
+            frame.at[t.opened - BAR, "regime"] for t in primary.closed_trades
+        ]
+        export(pd.DataFrame(breakdown), folder / "regimes.csv")
+        for row in breakdown:
+            if row["strategy"] == strategy:
+                print(f"{row['regime']} | {row['trades']} trades | net {row['net']:+.2f}")
     fold_rows = []
     for meta in data["folds"]:
         by_fold = [
@@ -318,21 +347,26 @@ def evaluate_v2(
             f"Fold {meta['fold']} | {len(by_fold)} trades | net {sum(t.net for t in by_fold):+.2f}"
         )
     export(pd.DataFrame(fold_rows), folder / "folds.csv")
-    export(pd.DataFrame(data["selection"]), folder / "thresholds.csv")
+    if data.get("selection"):
+        export(pd.DataFrame(data["selection"]), folder / "thresholds.csv")
     export(pd.DataFrame(records), folder / "comparison.csv")
     export(trades, folder / "trades.csv")
     export(pd.DataFrame(primary.equity, columns=["time", "equity"]), folder / "equity.csv")
     export(
-        frame[["fold", "m15", "h1", "h4", "ready", "p_buy", "p_sell", "signal"]]
+        frame[["fold", "m15", "h1", "h4", "ready", "p_buy", "p_sell", "signal", *extra]]
         .rename_axis("time")
         .reset_index(),
         folder / "signals.csv",
     )
     print(f"Reports | {folder}")
-    print("Refit for future candles only | " + describe(data["thresholds"]))
-    if summaries["V2"].trades < 100:
+    print(
+        ("Refit for future candles only" if strategy == "V2" else "Frozen V3 policy")
+        + " | "
+        + describe(data["thresholds"])
+    )
+    if summaries[strategy].trades < 100:
         print("Few trades. Treat the evidence as inconclusive.")
-    if summaries["V2"].net_return <= 0 or summaries["Higher slippage"].net_return <= 0:
+    if summaries[strategy].net_return <= 0 or summaries["Higher slippage"].net_return <= 0:
         print("No positive result under both cost scenarios.")
     if all(v is None for v in data["thresholds"].values()):
         print("Both directions are disabled by validation. No demo entries will be sent.")

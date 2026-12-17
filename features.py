@@ -145,3 +145,15 @@ def decisions(model: Any, x: pd.DataFrame, cfg: Settings) -> tuple[np.ndarray, n
     return np.where(
         (confidence >= cfg.min_probability) & (x.spread_ok > 0), labels, 0
     ), confidence
+
+
+def ask_prices(frame: pd.DataFrame, spec: Contract) -> tuple[np.ndarray, ...]:
+    """Use paired Ask bars where available. MT5 bid-only bars use prior reported spread."""
+    fields = ("open", "high", "low", "close")
+    paired = ["ask_" + col in frame for col in fields]
+    if any(paired):
+        if not all(paired):
+            raise ValueError("Incomplete Ask OHLC series")
+        return tuple(frame["ask_" + col].to_numpy(dtype=float) for col in fields)
+    shift = frame.spread.shift(1).to_numpy() * spec.point
+    return tuple(frame[col].to_numpy(dtype=float) + shift for col in fields)

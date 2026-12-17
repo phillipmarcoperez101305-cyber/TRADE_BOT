@@ -15,7 +15,7 @@ from sklearn.calibration import CalibratedClassifierCV
 from sklearn.frozen import FrozenEstimator
 
 from config import ROOT, Settings
-from features import FEATURES, WARMUP, build_features
+from features import FEATURES, WARMUP, ask_prices, build_features
 from mt5_client import Contract
 
 MODEL: Path = ROOT / "models" / "xau_v2.joblib"
@@ -123,11 +123,10 @@ def outcomes(frame: pd.DataFrame, side: int, cfg: Settings, spec: Contract) -> p
         raise ValueError("Need a direction and at least H+2 bars.")
     m = n - h - 1
     op, hi, lo, atr = (frame[k].to_numpy(dtype=float) for k in ("open", "high", "low", "atr_14"))
-    spread = frame.spread.shift(1).to_numpy() * spec.point
+    ask, ask_hi, ask_lo, _ = ask_prices(frame, spec)
     slip = cfg.slippage_points * spec.point
-    entry = op[1 : m + 1] + (spread[1 : m + 1] if side == 1 else 0) + side * slip
-    offset = spread if side == -1 else np.zeros(n)
-    quote = op + offset
+    entry = (ask if side == 1 else op)[1 : m + 1] + side * slip
+    quote = op if side == 1 else ask
     # Match the same rounded stop distances and limit prices used in simulation.
     sl, tp = np.full(m, np.nan), np.full(m, np.nan)
     for j in np.flatnonzero(np.isfinite(atr[:m]) & (atr[:m] > 0)):
@@ -151,8 +150,8 @@ def outcomes(frame: pd.DataFrame, side: int, cfg: Settings, spec: Contract) -> p
         if k == h + 1:
             exit_px[active] = q[active] - side * slip
             break
-        worst = (lo if side == 1 else hi)[window] + offset[window]
-        best = (hi if side == 1 else lo)[window] + offset[window]
+        worst = (lo if side == 1 else ask_hi)[window]
+        best = (hi if side == 1 else ask_lo)[window]
         stopped = active & (side * (worst - sl) <= 0)
         taken = active & ~stopped & (side * (best - tp) >= 0)
         exit_px[stopped] = sl[stopped] - side * slip

@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from config import MODEL, Settings, load_settings
-from features import FEATURES, decisions
+from features import FEATURES, ask_prices, decisions
 from mt5_client import Contract
 
 FORMAT = 1
@@ -92,6 +92,7 @@ def simulate(
     op, high, low, close, spreads, atr = (
         test[k].to_numpy() for k in ("open", "high", "low", "close", "spread", "atr_14")
     )
+    ask_open, ask_high, ask_low, ask_close = ask_prices(test, spec)
     slip = cfg.slippage_points * spec.point
     balance = peak = day_peak = cfg.initial_equity
     drawdown = 0.0
@@ -128,9 +129,7 @@ def simulate(
         locked |= equity <= 0 or equity <= day_peak * (1 - cfg.daily_max_drawdown)
 
     for i in range(1, len(test)):
-        # The final spread recorded for bar i is unavailable at its open.
-        spread = spreads[i - 1] * spec.point
-        bid, ask = op[i], op[i] + spread
+        bid, ask = op[i], ask_open[i]
         if local[i].date() != day:
             day, day_peak, locked = local[i].date(), mark(bid, ask), False
         for p in positions.copy():
@@ -151,6 +150,7 @@ def simulate(
             and contiguous
             and cfg.in_session(local[i].hour)
             and spreads[i - 1] <= cfg.max_spread_points
+            and ask - bid <= cfg.max_spread_points * spec.point + 1e-10
             and atr[i - 1] > 0
             and len(positions) < (cfg.max_open_trades if spec.hedging else 1)
             and (events is None or events.allow(times[i], equity))
@@ -161,16 +161,20 @@ def simulate(
             if lots and spec.valid_stops(side, bid, ask, sl, tp):
                 positions.append(Position(side, price, sl, tp, lots, i))
         for p in positions.copy():
-            shift = spread if p.side == -1 else 0
-            worst = low[i] if p.side == 1 else high[i] + shift
-            best = high[i] if p.side == 1 else low[i] + shift
+            worst = low[i] if p.side == 1 else ask_high[i]
+            best = high[i] if p.side == 1 else ask_low[i]
             if p.side * (worst - p.sl) <= 0:
                 settle(p, p.sl - p.side * slip, times[i] + bar, "stop")
             elif p.side * (best - p.tp) >= 0:
                 settle(p, p.tp, times[i] + bar, "target")
             elif i == len(test) - 1:
-                settle(p, close[i] + shift - p.side * slip, times[i] + bar, "end")
-        ending = mark(close[i], close[i] + spread)
+                settle(
+                    p,
+                    (close[i] if p.side == 1 else ask_close[i]) - p.side * slip,
+                    times[i] + bar,
+                    "end",
+                )
+        ending = mark(close[i], ask_close[i])
         observe(ending)
         daily[day] = ending
         if events is not None:

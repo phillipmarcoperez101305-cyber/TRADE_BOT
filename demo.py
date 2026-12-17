@@ -148,7 +148,7 @@ def run_demo(
                 if runner_type is Runner:
                     log.info("Use --start to run the original demo.")
                 else:
-                    log.info("Use v2.py paper to log the strategy without sending orders.")
+                    log.info("Use paper mode to log the strategy without sending orders.")
                 return
             client.cfg = demo_settings(cfg, account.login, execution_test)
             try:

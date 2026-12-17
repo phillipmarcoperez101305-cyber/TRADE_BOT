@@ -8,3 +8,5 @@ state/
 *.pyc
 reports/
 backups/
+download/
+.dukascopy-cache/
