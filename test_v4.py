@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -31,10 +32,13 @@ from v4_research import (
     load_v4,
     months,
     rejection,
+    report_rows,
     run,
     signature,
+    tagged,
     thresholds,
     validate,
+    validation_summary,
     windows,
 )
 from v4_strategy import broker_quotes, decisions, entries, tighten
@@ -182,6 +186,53 @@ class Research(unittest.TestCase):
         data = qualified()
         data["evidence"][-1]["by_setup"]["Buy trend"]["net"] = -5
         self.assertTrue(rejection(data["selected"], data["evidence"], RULE))
+
+    def test_export_mixed_empty_folds_without_pandas_warnings(self):
+        stamp = pd.Timestamp("2025-01-02", tz="UTC")
+        frame = pd.DataFrame(dict(regime=["bullish"], setup=["pullback"]), index=[stamp])
+        item = Closed(1, 1, stamp + BAR, stamp + BAR * 2, 0.01, -2, "stop")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            for make in (
+                lambda trades: tagged(frame, trades),
+                lambda trades: months(trades, "UTC"),
+            ):
+                full, empty = make([item]), make([])
+                joined = report_rows(
+                    [full.assign(fold=1), empty.assign(fold=2), empty.assign(fold=3)]
+                )
+                pd.testing.assert_frame_equal(joined, full.assign(fold=1))
+                pd.testing.assert_frame_equal(report_rows([empty, empty]), empty)
+
+    def test_older_validation_report_with_missing_or_stale_csv(self):
+        data = qualified()
+        rows = [
+            dict(r, signals=77, stage="validation", fold=3)
+            for r in data["evidence"]
+            if r["candidate"] != "portfolio"
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            self.assertNotIn("77 signals", validation_summary(data, folder)[1])
+            pd.DataFrame(rows).to_csv(folder / "results.csv", index=False)
+            self.assertIn("77 signals", validation_summary(data, folder)[1])
+            rows[-1]["trades"] = 777
+            pd.DataFrame(rows).to_csv(folder / "results.csv", index=False)
+            self.assertNotIn("77 signals", validation_summary(data, folder)[1])
+
+    def test_validation_explains_failures_without_arming(self):
+        data = qualified()
+        data["evidence"][0].update(trades=0, signals=0)
+        self.assertIn("no signals", validation_summary(data)[1])
+        data["evidence"][0].update(signals=60)
+        self.assertIn("signals but no fills", validation_summary(data)[1])
+        data["evidence"][0].update(trades=15, profit_factor=0.7, net_return=-0.1)
+        reason = validation_summary(data)[1]
+        self.assertIn("need 30 trades", reason)
+        self.assertIn("return must be positive", reason)
+        self.assertIn("PF must exceed 1", reason)
+        with self.assertRaises(ValueError):
+            validate(data, C, RULE)
 
     def test_train_round_trip_and_reports(self):
         with tempfile.TemporaryDirectory() as root, redirect_stdout(io.StringIO()):

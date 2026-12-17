@@ -49,18 +49,84 @@ def windows(size: int, horizon: int) -> list[tuple[slice, slice, slice, slice]]:
     return blocks
 
 
+def failed_checks(r: Report, minimum: int) -> list[str]:
+    """Return the qualification failures shared by decisions and diagnostics."""
+    if not r.trades:
+        return ["no completed trades"]
+    reasons = []
+    if r.trades < minimum:
+        reasons.append(f"need {minimum} trades")
+    if not (math.isfinite(r.net_return) and r.net_return > 0):
+        reasons.append("return must be positive")
+    if not r.profit_factor > 1:
+        reasons.append("PF must exceed 1")
+    if not (math.isfinite(r.final_equity) and r.final_equity > 0):
+        reasons.append("invalid ending equity")
+    if not (math.isfinite(r.max_drawdown) and 0 <= r.max_drawdown < 1):
+        reasons.append("invalid drawdown")
+    return reasons
+
+
 def passes(r: Report, minimum: int) -> bool:
-    """No trades, unknown figures or an unprofitable outcome can never qualify."""
-    return (
-        r.trades >= minimum
-        and math.isfinite(r.net_return)
-        and r.net_return > 0
-        and r.profit_factor > 1
-        and math.isfinite(r.final_equity)
-        and r.final_equity > 0
-        and math.isfinite(r.max_drawdown)
-        and 0 <= r.max_drawdown < 1
-    )
+    """Keep eligibility independent of the format used to print or export results."""
+    return not failed_checks(r, minimum)
+
+
+def report_rows(parts: list[pd.DataFrame]) -> pd.DataFrame:
+    """Skip empty folds without losing column headers when all folds are empty."""
+    nonempty = [x for x in parts if not x.empty]
+    if not nonempty:
+        return parts[0].iloc[:0].copy()
+    return pd.concat(nonempty, ignore_index=True)
+
+
+def validation_summary(data: dict, folder: Path = OUTPUT) -> list[str]:
+    """Explain saved final validation without refitting, fetching prices or placing orders."""
+    minimum = data["policy"]["min_trades"]
+    rows = [r for r in data["evidence"] if r["candidate"] != "portfolio"]
+    counts = {}
+    # Older artifacts store the number of signals only in results.csv.
+    # Only use that optional detail if all final validation results match.
+    if any("signals" not in r for r in rows):
+        try:
+            table = pd.read_csv(folder / "results.csv")
+            last = table.loc[(table.fold == 3) & (table.stage == "validation")].set_index(
+                ["candidate", "cost"]
+            )
+            if (
+                len(last) == len(rows)
+                and last.index.is_unique
+                and all(
+                    np.allclose(
+                        [
+                            last.at[(r["candidate"], r["cost"]), field]
+                            for field in Report.__annotations__
+                        ],
+                        [r[field] for field in Report.__annotations__],
+                        rtol=1e-10,
+                        atol=1e-12,
+                        equal_nan=True,
+                    )
+                    for r in rows
+                )
+            ):
+                counts = {
+                    key: int(n) for key, n in last.signals.items() if np.isfinite(n) and n >= 0
+                }
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError):
+            counts = {}
+    lines = [f"Last validation | minimum {minimum} trades and profitable at both costs"]
+    for row in rows:
+        name, cost = row["candidate"], row["cost"]
+        r = Report(**{f: row[f] for f in Report.__annotations__})
+        n = row.get("signals", counts.get((name, cost)))
+        reason = ", ".join(failed_checks(r, minimum)) or "passed"
+        if r.trades == 0 and n is not None:
+            reason = "no signals" if n == 0 else "signals but no fills"
+        count = f"{n} signals | " if n is not None else ""
+        metrics = f" | net {r.net_return:+.2%} | PF {r.profit_factor:.3f}" if r.trades else ""
+        lines.append(f"{name:13} {cost:8} | {count}{r.trades} trades{metrics} | {reason}")
+    return lines
 
 
 def run(
@@ -203,7 +269,14 @@ def fit(
                 result, journal = run(feed.iloc[val], orders, params, policy, spec)
                 passed = passes(result, policy.min_trades)
                 successful &= passed
-                evidence.append(dict(candidate=key, cost=name, **asdict(result)))
+                evidence.append(
+                    dict(
+                        candidate=key,
+                        cost=name,
+                        signals=int(np.count_nonzero(orders[:-1])),
+                        **asdict(result),
+                    )
+                )
                 logs.append(
                     dict(
                         fold=fold,
@@ -313,6 +386,6 @@ def fit(
         ("signals", signals_log),
         ("equity", equity),
     ]:
-        export(pd.concat(parts, ignore_index=True), folder / f"{name}.csv")
+        export(report_rows(parts), folder / f"{name}.csv")
     print(f"Reports | {folder}")
     return data

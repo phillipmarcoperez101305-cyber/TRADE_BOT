@@ -23,7 +23,15 @@ from v2 import V2Runner, launch_model, settings, status
 from v2_model import BAR, Policy, probabilities
 from v2_review import export
 from v2_risk import history
-from v4_research import MODEL, OUTPUT, fit, load_v4, months, validate
+from v4_research import (
+    MODEL,
+    OUTPUT,
+    fit,
+    load_v4,
+    months,
+    validate,
+    validation_summary,
+)
 from v4_strategy import decisions, entries, tighten
 
 log = logging.getLogger("xau.v4")
@@ -260,13 +268,24 @@ def train(cfg: Settings, policy: Policy) -> dict:
 
 
 def explain(data: dict) -> None:
-    print(f"Latest final test | {data['test_start']} to {data['cutoff']}")
-    for row in data["evidence"]:
-        if row["candidate"] == "portfolio":
+    for line in validation_summary(data):
+        print(line)
+    if data["selected"]:
+        print(f"Latest final test | {data['test_start']} to {data['cutoff']}")
+        for row in data["evidence"]:
+            if row["candidate"] != "portfolio":
+                continue
+            if not row["trades"]:
+                print(
+                    f"{row['cost']} | no completed trades. Win rate and profit factor undefined."
+                )
+                continue
             print(
                 f"{row['cost']} | trades {row['trades']} | net {row['net_return']:.2%} | "
                 f"PF {row['profit_factor']:.3f} | drawdown {row['max_drawdown']:.2%}"
             )
+    else:
+        print("No setups advanced to the last test. No portfolio performance to measure.")
     if data["reasons"]:
         print("V4 BLOCKED | " + " | ".join(data["reasons"]))
     else:
@@ -316,7 +335,7 @@ def main() -> None:
         return
     if action == "run":
         action = "start"
-    if action in ("start","check") and reasons:
+    if action in ("start", "check") and reasons:
         raise DemoSafetyError("No orders sent. Final checks failed. Use v4.py paper to monitor.")
     if cfg.mt5_login and cfg.mt5_login != data["login"]:
         raise DemoSafetyError("Configured login differs from the V4 demo account.")
