@@ -1,6 +1,7 @@
 """Reproduce a held-out backtest offline from a trusted training artifact."""
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -78,6 +79,7 @@ def simulate(
     spec: Contract,
     *,
     events: SimulationEvents | None = None,
+    adjust: Callable | None = None,
 ) -> Report:
     """Act at t+1 using only the forecast, ATR and spread known through close t."""
     if (
@@ -140,6 +142,10 @@ def simulate(
                 settle(p, p.tp, times[i], "gap target")
             elif i - p.opened >= cfg.horizon_bars:
                 settle(p, quote - p.side * slip, times[i], "timeout")
+            elif adjust is not None and times[i] - times[i - 1] == bar:
+                # The old stop handles the opening gap. Only then can a change take effect.
+                prior = close[i - 1] if p.side == 1 else ask_close[i - 1]
+                p.sl = float(adjust(p.side, p.price, p.sl, prior, atr[i - 1], quote, spec, cfg))
         equity = mark(bid, ask)
         observe(equity)
         side = int(signals[i - 1])

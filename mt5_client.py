@@ -432,6 +432,17 @@ class MT5Client:
 
     def _preflight(self, request: dict) -> tuple[dict, bool]:
         """Bind a validated payload to its exact calling convention."""
+        if "action" in request and request["action"] == getattr(
+            self.api, "TRADE_ACTION_SLTP", None
+        ):
+            result, named = self._check_payload(request)
+            log.info(
+                "Stop check %s retcode=%s comment=%s", request, result.retcode, result.comment
+            )
+            if result.retcode != 0:
+                self._error("SLTP check rejected")
+                raise BrokerError(f"Stop check failed {result.retcode} {result.comment}")
+            return request.copy(), named
         for mode in self.fillings(self.call("symbol_info", self.symbol)):
             payload = dict(request, type_filling=mode)
             result, named = self._check_payload(payload)

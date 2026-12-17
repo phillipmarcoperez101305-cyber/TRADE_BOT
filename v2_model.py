@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -111,7 +112,14 @@ def design(bars: pd.DataFrame, cfg: Settings) -> pd.DataFrame:
     return bars.join(x)
 
 
-def outcomes(frame: pd.DataFrame, side: int, cfg: Settings, spec: Contract) -> pd.Series:
+def outcomes(
+    frame: pd.DataFrame,
+    side: int,
+    cfg: Settings,
+    spec: Contract,
+    *,
+    adjust: Callable | None = None,
+) -> pd.Series:
     """Net profitable Buy or Sell? Start next open and allow H bars plus the timeout open.
 
     Predictors never access this function. A gap through a stop exits at the quote.
@@ -123,7 +131,7 @@ def outcomes(frame: pd.DataFrame, side: int, cfg: Settings, spec: Contract) -> p
         raise ValueError("Need a direction and at least H+2 bars.")
     m = n - h - 1
     op, hi, lo, atr = (frame[k].to_numpy(dtype=float) for k in ("open", "high", "low", "atr_14"))
-    ask, ask_hi, ask_lo, _ = ask_prices(frame, spec)
+    ask, ask_hi, ask_lo, ask_close = ask_prices(frame, spec)
     slip = cfg.slippage_points * spec.point
     entry = (ask if side == 1 else op)[1 : m + 1] + side * slip
     quote = op if side == 1 else ask
@@ -137,6 +145,10 @@ def outcomes(frame: pd.DataFrame, side: int, cfg: Settings, spec: Contract) -> p
         np.minimum(side * (quote[1 : m + 1] - sl), side * (tp - quote[1 : m + 1]))
         >= max(spec.tick_size, spec.stops_points * spec.point) - 1e-10
     )
+    if adjust is not None:
+        contiguous = np.diff(frame.index.as_unit("ns").asi8) == BAR.value
+        valid &= ask[1 : m + 1] - op[1 : m + 1] <= cfg.max_spread_points * spec.point + 1e-10
+        prior = frame.close.to_numpy() if side == 1 else ask_close
     active = valid.copy()
     exit_px = np.full(m, np.nan)
     for k in range(1, h + 2):
@@ -150,6 +162,10 @@ def outcomes(frame: pd.DataFrame, side: int, cfg: Settings, spec: Contract) -> p
         if k == h + 1:
             exit_px[active] = q[active] - side * slip
             break
+        if adjust is not None and k > 1:
+            past = slice(k - 1, k - 1 + m)
+            proposed = adjust(side, entry, sl, prior[past], atr[past], q, spec, cfg)
+            sl = np.where(active & contiguous[past], proposed, sl)
         worst = (lo if side == 1 else ask_hi)[window]
         best = (hi if side == 1 else ask_lo)[window]
         stopped = active & (side * (worst - sl) <= 0)

@@ -1,5 +1,7 @@
 # XAU/USD trading with MetaTrader 5
 
+**[V4 guide for MT5 demo accounts](V4.md)**. Train on broker M15 candles with trend and pullback entries, broker spread estimates, break-even and trailing stops, monthly reports and a final profitability check before demo startup. The **run** command can place demo orders automatically after passing the checks. Use **train** for research only. V1 through V3 remain available.
+
 **[V3 setup and upgrade guide](V3.md)** — train on paired Dukascopy Bid and Ask CSVs, evaluate bullish, bearish and sideways periods and reserve recent MT5 history for a separate broker test. V3 runs on demo accounts only. To use an existing V2 folder follow the V3 updater steps. New installations can follow steps 1 to 3 below and then switch to V3.md.
 
 **[V2 demo trading](V2.md)**. V2 adds separate Buy and Sell models, closed H1 and H4 confirmation, M15 momentum, four walk-forward tests, position-level demo results and a loss cooldown. Use the upgrade instructions if you already have the original project. For a fresh setup, complete steps 1 to 3 here and then follow the V2 guide. Keep the original bot stopped during a switch.
